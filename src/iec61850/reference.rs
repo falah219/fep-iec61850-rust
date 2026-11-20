@@ -225,6 +225,16 @@ mod tests {
         }
     }
 
+    /// RCB & dataset di LN selain LLN0 (IED 9302 `LD/MainCSWI1.RP.brcbName01`) dikonversi sama dengan LLN0.
+    #[test]
+    fn rcb_dataset_ln_selain_lln0() {
+        let n = dataset_to_mms("LD/MainCSWI1.dsCtl").unwrap();
+        assert_eq!((n.domain.as_str(), n.item.as_str()), ("LD", "MainCSWI1$dsCtl"));
+        assert_eq!(dataset_from_mms("LD", "MainCSWI1$dsCtl"), "LD/MainCSWI1.dsCtl");
+        let n = rcb_to_mms("LD/MainCSWI1.RP.brcbName01").unwrap();
+        assert_eq!((n.domain.as_str(), n.item.as_str()), ("LD", "MainCSWI1$RP$brcbName01"));
+    }
+
     #[test]
     fn referensi_kontrol() {
         let n = control_to_mms("SIMIED1LD0/CSWI1.Pos").unwrap();

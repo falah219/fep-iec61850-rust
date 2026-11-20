@@ -24,6 +24,11 @@ pub(crate) struct ReportCtx {
     pub(crate) alive: Arc<Liveness>,
 }
 
+/// BRCB dari tag `.BR.` di referensi (LN apa saja), bukan dari nama RCB.
+fn is_brcb(rcb_ref: &str) -> bool {
+    rcb_ref.contains(".BR.")
+}
+
 impl ReportCtx {
     /// `source`/`rcb` pesan dari report ini: RCB yang MENERIMA report (konteks handler), bukan tebakan dari
     /// dataset. `rcb_ref` = `iec61850_report_controls.rcb_reference` apa adanya (bukan format MMS `LLN0$BR$...`).
@@ -74,7 +79,7 @@ impl ReportCtx {
         // EntryID dicatat SETELAH report diproses: saat reconnect IED melanjutkan dari entri berikutnya.
         let entry_id = (!report.entry_id.is_empty()).then(|| report.entry_id.clone());
         let seq = report.has(iec61850_mms::report::opt::SEQ_NUM).then_some(report.seq_num);
-        let brcb = self.rcb_ref.contains(".BR.");
+        let brcb = is_brcb(&self.rcb_ref);
         rtu.log_data(|| {
             let id = entry_id.as_deref().filter(|_| brcb);
             traffic::report_rx(&self.rcb_ref, &self.dataset, mask, entries, seq, id)
@@ -124,6 +129,8 @@ mod tests {
             "iec61850SC01_LD0/LLN0.BR.brcbST01",
             "iec61850SC01_LD0/LLN0.BR.brcbST02",
             "iec61850SC01_LD0/LLN0.RP.urcbMX01",
+            // RCB di LN selain LLN0 (IED 9302): rcb = rcb_reference apa adanya, tanpa asumsi LLN0
+            "iec61850SC01_LD0/MainCSWI1.RP.brcbName01",
         ];
         let ctxs = report_ctxs(&db);
         for (c, want) in ctxs.iter().zip(db) {
@@ -132,6 +139,8 @@ mod tests {
             assert_eq!((o.source(), o.rcb()), ("REPORT", Some(want)));
         }
         assert!(ctxs[2].origin().rcb().is_some_and(|r| r.contains(".RP.")));
+        // nama "brcb..." di .RP. tetap URCB (EntryID hanya untuk .BR.)
+        assert!(!is_brcb(&ctxs[3].rcb_ref) && is_brcb(&ctxs[0].rcb_ref));
     }
 
     /// Report tanpa anggota yang dikenal tidak boleh panik atau menulis state.
