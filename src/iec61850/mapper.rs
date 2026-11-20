@@ -6,7 +6,7 @@
 //! Dengan field bernama, pertanyaannya tidak muncul lagi.
 
 use iec61850_model::{Quality, Source, Timestamp, Validity};
-use iec61850_mms::report::reason;
+use iec61850_mms::report::{opt, reason};
 use iec61850_mms::typed::TypedData;
 use serde_json::Value;
 
@@ -131,6 +131,25 @@ pub fn trg_ops_text(bits: u8) -> String {
     .map(|(_, n)| n)
     .collect::<Vec<_>>()
     .join(",")
+}
+
+/// Bit OptFlds (`iec61850_mms::report::opt`, BUKAN bit libiec61850) -> nama atribut SCL `OptFields`,
+/// urutan = urutan teks (sama dengan `scl::opt_flds_text`).
+pub const OPT_FLDS: [(u16, &str); 9] = [
+    (opt::SEQ_NUM, "seqNum"),
+    (opt::TIME_STAMP, "timeStamp"),
+    (opt::DATA_SET, "dataSet"),
+    (opt::REASON, "reasonCode"),
+    (opt::DATA_REF, "dataRef"),
+    (opt::BUF_OVFL, "bufOvfl"),
+    (opt::ENTRY_ID, "entryID"),
+    (opt::CONF_REV, "configRef"),
+    (opt::SEGMENTATION, "segmentation"),
+];
+
+/// Bitmask OptFlds -> `seqNum,timeStamp,...` (format sama dengan SCL_IMPORT). Bit tidak dikenal diabaikan.
+pub fn opt_flds_text(bits: u16) -> String {
+    OPT_FLDS.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n).collect::<Vec<_>>().join(",")
 }
 
 pub fn float_value(v: f64) -> Value {
@@ -414,5 +433,19 @@ mod tests {
             let bits = parse_trg_ops(s).unwrap().unwrap_or(0);
             assert_eq!(trg_ops_text(bits), s, "bolak-balik {s:?}");
         }
+    }
+
+    #[test]
+    fn opt_flds() {
+        use opt::{CONF_REV, DATA_SET, ENTRY_ID, REASON, SEQ_NUM, TIME_STAMP};
+        assert_eq!(opt_flds_text(0), "");
+        assert_eq!(opt_flds_text(TIME_STAMP), "timeStamp");
+        // sama dengan string SCL di test scl.rs (katalog_cid_satu_ied)
+        let scl = SEQ_NUM | TIME_STAMP | DATA_SET | REASON | ENTRY_ID | CONF_REV;
+        assert_eq!(opt_flds_text(scl), "seqNum,timeStamp,dataSet,reasonCode,entryID,configRef");
+        // urutan tetap walau bit diurutkan lain; bit 0 (reserved) dan bit tak dikenal diabaikan
+        assert_eq!(opt_flds_text(0x3FF | 1 << 10), "seqNum,timeStamp,dataSet,reasonCode,dataRef,bufOvfl,entryID,configRef,segmentation");
+        assert_eq!(opt_flds_text(1), "");
+        assert_eq!(opt_flds_text(u16::MAX).split(',').count(), OPT_FLDS.len());
     }
 }

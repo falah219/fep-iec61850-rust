@@ -557,7 +557,7 @@ fn fcda(f: &iec61850_scl::Fcda, ied: &str, lds: &HashMap<&str, String>) -> Datas
     }
 }
 
-/// Nama OptFields yang true, urutan tetap karena masuk ke JSON SCL_IMPORT.
+/// Nama OptFields yang true, urutan tetap karena masuk ke JSON SCL_IMPORT (sama dengan `mapper::OPT_FLDS`; SCL tanpa segmentation).
 fn opt_flds_text(o: &iec61850_scl::OptFields) -> String {
     [
         ("seqNum", o.seq_num.as_str()),
@@ -565,9 +565,9 @@ fn opt_flds_text(o: &iec61850_scl::OptFields) -> String {
         ("dataSet", o.data_set.as_str()),
         ("reasonCode", o.reason_code.as_str()),
         ("dataRef", o.data_ref.as_str()),
+        ("bufOvfl", o.buf_ovfl.as_str()),
         ("entryID", o.entry_id.as_str()),
         ("configRef", o.config_ref.as_str()),
-        ("bufOvfl", o.buf_ovfl.as_str()),
     ]
     .into_iter()
     .filter(|(_, v)| flag(v, false))
@@ -954,6 +954,8 @@ mod tests {
             (&got.reference, got.buffered, &got.dataset, &got.trg_ops, got.intg_pd_ms, &got.members),
             (&want.reference, want.buffered, &want.dataset, &want.trg_ops, want.intg_pd_ms, &want.members)
         );
+        // conf_rev / buf_tm_ms / opt_flds: BROWSE (dari IED) dan SCL berformat sama
+        assert_eq!((got.conf_rev, got.buf_tm_ms, &got.opt_flds), (want.conf_rev, want.buf_tm_ms, &want.opt_flds));
     }
 
     #[test]

@@ -789,6 +789,11 @@ impl Rcb {
         self.values.rpt_ena.unwrap_or(false)
     }
 
+    /// `ConfRev` (0 kalau IED tidak mengirimnya).
+    pub fn conf_rev(&self) -> u32 {
+        self.values.conf_rev.unwrap_or(0)
+    }
+
     pub fn rpt_id(&self) -> Option<String> {
         self.values.rpt_id.clone()
     }
