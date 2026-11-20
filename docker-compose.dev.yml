@@ -1,13 +1,19 @@
-# Lingkungan development lokal FEP IEC 61850: hanya toolchain (Rust + libIEC61850).
+# Lingkungan development lokal FEP IEC 61850: hanya toolchain Rust + alat commissioning.
 # Kafka, Postgres, dan simulator IED TIDAK disertakan di sini.
 # Simulator opsional ada di docker-compose.sim.yml (2 IED) dan docker-compose.sim20.yml (20 IED).
 
 services:
   dev:
-    build: { context: ., dockerfile: docker/Dockerfile.dev, target: dev }
+    # Context satu tingkat di atas: FEP memakai crate ../iec61850-rs lewat path dependency.
+    build:
+      context: ..
+      dockerfile: iconics-fep-iec61850/docker/Dockerfile.dev
+      target: dev
     command: sleep infinity
     volumes:
       - .:/work
+      # Library-nya ikut dimount supaya perubahan di crate langsung terbawa.
+      - ../iec61850-rs:/iec61850-rs
       - cargo-registry:/usr/local/cargo/registry
       - cargo-git:/usr/local/cargo/git
       - target:/work/target

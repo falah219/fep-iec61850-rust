@@ -25,16 +25,21 @@ deadpool-postgres = "0.14"
 surge-ping = "0.8"
 futures = "0.3.31"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# preserve_order: urutan field JSON = urutan di struct, jadi payload yang dikirim sama dengan
+# contoh di docs/KAFKA_PAYLOADS.md (dan test urutan field di scl_import lulus). Tanpa fitur ini
+# serde_json memakai BTreeMap dan field keluar urut abjad.
+serde_json = { version = "1.0", features = ["preserve_order"] }
 dotenv = "0.15"
-roxmltree = "0.20"
+
+# Stack IEC 61850 sendiri, menggantikan libiec61850 lewat FFI.
+# Semuanya Rust murni, jadi FEP ini tidak punya satu pun blok unsafe.
+iec61850-mms = { path = "../iec61850-rs/crates/mms", features = ["tls"] }
+iec61850-model = { path = "../iec61850-rs/crates/model" }
+iec61850-scl = { path = "../iec61850-rs/crates/scl" }
 rdkafka = { version = "0.36", features = ["cmake-build", "ssl", "sasl", "tokio"] }
 # Kunci sama dengan FEP IEC 104. rdkafka-sys 4.10 (librdkafka 2.12) butuh header curl
 # walau curl dimatikan -> gagal build tanpa libcurl-dev.
 rdkafka-sys = "=4.9.0"
-
-[build-dependencies]
-bindgen = "0.73"
 
 [profile.release]
 lto = "thin"

@@ -5,13 +5,14 @@
 //!   berikutnya dikirim satu baris ringkas (bertimestamp, sama dengan baris data).
 //! - Baris CONTROL selalu dikirim (audit).
 //!
-//! Dipanggil juga dari thread report libIEC61850: hanya atomik + format string, tanpa lock.
+//! Dipanggil juga dari task report: hanya atomik + format string, tanpa lock.
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
+use iec61850_mms::report::reason;
+
 use crate::domain::CtlVal;
-use crate::ffi;
 
 /// Timestamp UTC ISO-8601, format sama dengan `get_timestamp()` FEP IEC 104.
 pub fn ts() -> String {
@@ -64,13 +65,13 @@ pub fn short(reference: &str) -> &str {
 }
 
 /// Gabungan reason-for-inclusion unik, urutan tetap.
-pub fn reason_names(mask: u32) -> String {
+pub fn reason_names(mask: u8) -> String {
     let names: Vec<&str> = [
-        (ffi::IEC61850_REASON_DATA_CHANGE, "dchg"),
-        (ffi::IEC61850_REASON_QUALITY_CHANGE, "qchg"),
-        (ffi::IEC61850_REASON_DATA_UPDATE, "dupd"),
-        (ffi::IEC61850_REASON_INTEGRITY, "integrity"),
-        (ffi::IEC61850_REASON_GI, "gi"),
+        (reason::DATA_CHANGE, "dchg"),
+        (reason::QUALITY_CHANGE, "qchg"),
+        (reason::DATA_UPDATE, "dupd"),
+        (reason::INTEGRITY, "integrity"),
+        (reason::GI, "gi"),
     ]
     .into_iter()
     .filter(|(bit, _)| mask & bit != 0)
@@ -84,8 +85,8 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// Report masuk. `entry_id` hanya untuk BRCB. Report reason gi -> baris GI RX.
-pub fn report_rx(rcb: &str, dataset: &str, mask: u32, entries: usize, seq: Option<u16>, entry_id: Option<&[u8]>) -> String {
-    if mask & ffi::IEC61850_REASON_GI != 0 {
+pub fn report_rx(rcb: &str, dataset: &str, mask: u8, entries: usize, seq: Option<u32>, entry_id: Option<&[u8]>) -> String {
+    if mask & reason::GI != 0 {
         return format!("GI RX - RCB: {}, Entries: {entries}", short(rcb));
     }
     let seq = seq.map_or_else(|| "-".to_string(), |s| s.to_string());
@@ -195,8 +196,8 @@ pub fn add_cause_name(c: i32) -> String {
 mod tests {
     use super::*;
 
-    const DCHG: u32 = ffi::IEC61850_REASON_DATA_CHANGE;
-    const QCHG: u32 = ffi::IEC61850_REASON_QUALITY_CHANGE;
+    const DCHG: u8 = reason::DATA_CHANGE;
+    const QCHG: u8 = reason::QUALITY_CHANGE;
 
     fn body(line: &str) -> &str {
         // "<ts> <isi>": ts ISO-8601 UTC berakhiran Z
@@ -224,7 +225,7 @@ mod tests {
     fn format_gi_poll_control() {
         assert_eq!(gi_tx("LD/LLN0.BR.brcbST01"), "GI TX - RCB: brcbST01");
         assert_eq!(
-            report_rx("LD/LLN0.BR.brcbST01", "DS", ffi::IEC61850_REASON_GI, 7, Some(1), None),
+            report_rx("LD/LLN0.BR.brcbST01", "DS", reason::GI, 7, Some(1), None),
             "GI RX - RCB: brcbST01, Entries: 7"
         );
         assert_eq!(poll_rx("LD/GGIO1[MX]", 4), "POLL RX - Group: LD/GGIO1[MX], Elements: 4");

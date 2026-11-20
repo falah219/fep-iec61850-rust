@@ -1,45 +1,57 @@
 # Third-party notices
 
-## libIEC61850
+## Stack IEC 61850
+
+FEP ini **tidak lagi memakai libIEC61850**. Seluruh protokol IEC 61850 (MMS/8-1, GOOSE, Sampled
+Values, SCL/61850-6) datang dari crate Rust `iec61850-rs` di repo sebelah:
 
 | | |
 |---|---|
-| Versi | **v1.6.2.1** (tag git `v1.6.2.1`) |
-| Commit | `6e7a603c771d6124cd3cafea7ec38b7e0f2e7aaf` |
-| Sumber | https://github.com/mz-automation/libiec61850 |
-| Pembuat | MZ Automation GmbH |
-| Lisensi | **GPLv3** (lihat [native/libiec61850/COPYING](native/libiec61850/COPYING)) atau lisensi komersial dari MZ Automation |
-| Lokasi di repo | [native/libiec61850/](native/libiec61850/) |
-| Dipakai oleh | `Dockerfile` (produksi) dan `docker/Dockerfile.dev` (stage `libiec61850`): build dari folder ini, tanpa unduh dari internet. Di-link statis ke binary `fep-iec61850` dan `tools/iec61850-cli`. |
+| Nama | `iec61850-rs` |
+| Lokasi | `../iec61850-rs` (path dependency, lihat `Cargo.toml`) |
+| Crate yang dipakai | `iec61850-mms`, `iec61850-model`, `iec61850-scl` |
+| Lisensi | MIT |
+| Bahasa | Rust murni, `#![forbid(unsafe_code)]` |
 
-### Perubahan dari source asli
+Akibatnya:
 
-Source disalin dari tag di atas. Perubahannya:
+- **Tidak ada folder `native/`**, tidak ada build C, tidak ada `bindgen`, tidak ada `build.rs`,
+  dan tidak ada satu pun blok `unsafe` di FEP ini.
+- Image produksi & dev tidak lagi memasang `clang`/`libclang-dev`. `cmake` tetap ada, tapi
+  hanya karena `rdkafka` membangun librdkafka dari source.
+- Build context Docker naik satu tingkat supaya `../iec61850-rs` ikut terbaca
+  (lihat komentar di `Dockerfile`).
+- **Pertanyaan lisensi GPLv3 tidak berlaku lagi** (docs/CATATAN_TERBUKA.md no. 11): tidak ada
+  lagi kode GPLv3 yang di-link ke binary FEP, jadi tidak perlu lisensi komersial MZ Automation
+  dan tidak ada kewajiban menyertakan source GPLv3.
 
-- Folder `.git` tidak disertakan.
-- `examples/`: hanya `server_example_basic_io` (simulator IED + `simpleIO_direct_control.cid`) dan
-  `mms_utility` yang disertakan. Keduanya dipakai `docker/Dockerfile.dev`. Contoh lain dihapus.
-- `examples/CMakeLists.txt` **diubah**: hanya memanggil `add_subdirectory` untuk dua contoh di atas.
-- Test & fuzzing yang tidak dipakai dihapus: `fuzz/`, `dotnet/tests/`, `pyiec61850/test_pyiec61850.py`.
-- **Patch kode** (ditandai komentar `fep-iec61850` di source):
-  - `src/iec61850/client/client_control.c` + `inc/iec61850_client.h`: fungsi baru
-    `ControlObjectClient_setLastCtlVal()` supaya Cancel membawa ctlVal SELECT terakhir, juga kalau SELECT
-    ditolak IED (aslinya ctlVal hanya diperbarui setelah select/operate sukses).
-  - `src/iec61850/client/ied_connection.c` (`handleLastApplErrorMessage`): `error` / `ctlNum` / `addCause`
-    diterima sebagai INTEGER maupun UNSIGNED. Aslinya LastApplError dengan tipe lain dibuang diam-diam.
+### Dua patch libIEC61850 yang dulu dibawa repo ini
 
-File lain (termasuk `COPYING`, `README.md`, `CHANGELOG`) tidak diubah.
+Keduanya sudah menjadi perilaku bawaan `iec61850-rs`, jadi tidak ada yang perlu dipatch:
 
-### Lisensi
+1. **Cancel membawa ctlVal SELECT terakhir, juga kalau SELECT ditolak IED.**
+   Dulu butuh `ControlObjectClient_setLastCtlVal()` tambahan karena libIEC61850 hanya
+   memperbarui ctlVal setelah select/operate sukses. Sekarang `iec61850::client::Control`
+   mencatat nilainya sebelum request dikirim, jadi `Control::last_ctl_val()` benar apa pun
+   jawaban IED.
 
-libIEC61850 berlisensi ganda: GPLv3 atau komersial. FEP me-link libIEC61850 **secara statis**.
-Kalau binary FEP didistribusikan di bawah GPLv3, source lengkap (termasuk folder ini) harus ikut
-tersedia. Kalau tidak, dibutuhkan lisensi komersial MZ Automation. Status lisensi masih menunggu
-konfirmasi tim (docs/CATATAN_TERBUKA.md no. 11).
+2. **LastApplError dengan `error`/`ctlNum`/`addCause` bertipe INTEGER maupun UNSIGNED.**
+   Dulu libIEC61850 membuang LastApplError yang memakai tipe lain diam-diam. Decoder
+   `iec61850-mms` menerima keduanya, dan ada test yang menjaganya
+   (`report::included_tests::last_appl_error_accepts_integer_and_unsigned_fields`).
 
-### Ganti versi
+## Simulator IED untuk pengujian
 
-1. Unduh source tag baru dari https://github.com/mz-automation/libiec61850.
-2. Ganti isi `native/libiec61850/` dengan source itu, lalu ulangi perubahan di atas (hapus `.git`, contoh
-   yang tidak dipakai, dan test; sesuaikan `examples/CMakeLists.txt`), dan terapkan lagi patch kode di atas.
-3. Perbarui versi & commit di file ini, lalu build ulang image dev dan produksi.
+`docker/Dockerfile.dev` dulu membangun `server_example_basic_io` dan `mms_utility` dari source
+libIEC61850. Penggantinya:
+
+| Dulu | Sekarang |
+|---|---|
+| `ied-sim` (`server_example_basic_io`) | `ied_simulator` dari `iec61850-rs` (MMS + reporting + kontrol + GOOSE) |
+| `mms_utility` | `tools/iec61850-cli` milik repo ini: `browse` dan `poll` |
+
+## Dependency Rust lain
+
+Dependency crates.io (tokio, rdkafka, tokio-postgres, serde, chrono, dan seterusnya) tercantum di
+`Cargo.toml` beserta versinya; lisensinya MIT/Apache-2.0 kecuali disebut lain oleh crate-nya
+sendiri. `rdkafka` membangun librdkafka (BSD-2-Clause) dari source saat build.

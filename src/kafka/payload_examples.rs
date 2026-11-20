@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use iec61850_model::{Quality, Source, Timestamp, Validity};
 use serde_json::Value;
 
 use super::consumer::{parse, KafkaEvent};
@@ -11,7 +12,8 @@ use super::event_handler::is_ours;
 use super::models::{DataMessage, ManualSetEventResponse, RtuLoggingMessage, RtuStatusMessage};
 use super::{TOPIC_BROWSE_RESPONSE, TOPIC_DATAPOINTS, TOPIC_MANUAL_SET_RESPONSE, TOPIC_RTU_DATAS, TOPIC_RTU_LOGGING, TOPIC_RTU_STATUS};
 use crate::domain::CtlVal;
-use crate::ffi;
+use iec61850_mms::report::reason;
+
 use crate::iec61850::mapper::{action_rank, quality_flag};
 use crate::iec61850::traffic::{self, TrafficLog};
 
@@ -134,7 +136,27 @@ fn semua_contoh_produce_dicek() {
 #[test]
 fn contoh_rtu_datas_dan_datapoints() {
     // semua nama flag dari kode: semua bit detail + INVALID + CLOCK_NOT_SYNC, ditambah QUESTIONABLE dan GOOD
-    let flags = quality_flag(Some(0xFFFE), Some(0x20));
+    // Semua bit detail + INVALID, dan jam tidak tersinkron.
+    let all_bits = Quality {
+        validity: Validity::Invalid,
+        overflow: true,
+        out_of_range: true,
+        bad_reference: true,
+        oscillatory: true,
+        failure: true,
+        old_data: true,
+        inconsistent: true,
+        inaccurate: true,
+        source: Source::Substituted,
+        test: true,
+        operator_blk: true,
+        derived_invalid: true,
+    };
+    let unsynced = Timestamp {
+        clock_not_sync: true,
+        ..Timestamp::now()
+    };
+    let flags = quality_flag(Some(&all_bits), Some(&unsynced));
     let known: Vec<&str> = flags.split('|').chain(["QUESTIONABLE", "GOOD"]).collect();
     for topic in [TOPIC_RTU_DATAS, TOPIC_DATAPOINTS] {
         let exs = examples_of("produce", topic);
@@ -243,9 +265,9 @@ fn contoh_rtu_logging() {
         assert_eq!(serde_json::to_value(&m).unwrap(), v, "{name}");
         // isi baris = keluaran traffic.rs
         let expected = match variant(&name) {
-            "traffic_report" => traffic::report_rx(RCB, DS, ffi::IEC61850_REASON_DATA_CHANGE, 2, Some(15), Some(&[0x0a, 0, 0, 0, 0, 0, 0, 0])),
+            "traffic_report" => traffic::report_rx(RCB, DS, reason::DATA_CHANGE, 2, Some(15), Some(&[0x0a, 0, 0, 0, 0, 0, 0, 0])),
             "traffic_gi_tx" => traffic::gi_tx(RCB),
-            "traffic_gi_rx" => traffic::report_rx(RCB, DS, ffi::IEC61850_REASON_GI, 12, Some(1), None),
+            "traffic_gi_rx" => traffic::report_rx(RCB, DS, reason::GI, 12, Some(1), None),
             "traffic_poll" => traffic::poll_rx("simpleIOGenericIO/GGIO1[MX]", 4),
             "control_tx" => traffic::control_tx("SELECT", POS, Some(traffic::ctl_val_text(CtlVal::Bool(true)).as_str()), "operator1"),
             "control_rx_positive" => traffic::control_rx("SELECT", POS, None),

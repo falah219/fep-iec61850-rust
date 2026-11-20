@@ -24,21 +24,26 @@ docker compose -f docker-compose.dev.yml exec -w /work dev cargo test payload   
 ## Fase 1 — Lingkungan dev + simulator IED
 
 Isi:
-- `docker/Dockerfile.dev` — build **libIEC61850 v1.6.2.1** sekali dari source di [native/libiec61850/](native/libiec61850/)
-  (tanpa unduh dari internet; versi, sumber & perubahan di [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)), lalu dipakai oleh:
-  - stage `dev`: Rust + clang/bindgen + libIEC61850 (untuk fase 2 dst.)
-  - stage `ied-sim`: contoh server `server_example_basic_io` sebagai IED simulasi
+- `docker/Dockerfile.dev` — dua stage, keduanya dibangun dari crate `iec61850-rs` di repo sebelah
+  (lihat [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)):
+  - stage `dev`: Rust + alat commissioning (`browse`, `poll`) untuk build & test FEP
+  - stage `ied-sim`: `ied_simulator` dari `iec61850-rs` sebagai IED simulasi (MMS + reporting +
+    kontrol + GOOSE)
 - `docker-compose.yml` — jalankan FEP dari image produksi (pola sama dengan FEP IEC 104): `.env`,
   `network_mode: host`, `docker compose up -d --build`.
 - `docker-compose.dev.yml` — hanya service `dev` (toolchain). Kafka, Postgres, dan simulator tidak disertakan.
 - `docker-compose.sim.yml` — **opsional**: simulator `ied-sim-1`, `ied-sim-2`. Tidak perlu kalau sudah memakai
   service simulator sendiri (sesuaikan `ip_address`/`port` di seed). `docker-compose.sim20.yml` = 20 simulator.
 
-Model simulator (`server_example_basic_io`):
-- LD `simpleIOGenericIO`, LN `GGIO1`
-- `AnIn1..4` (MV, berubah tiap 100 ms, gelombang sinus)
-- `SPCSO1..4` (SPC, bisa dikontrol), `Ind1..4` (SPS)
-- Maksimal 2 koneksi MMS per simulator.
+Model simulator (`ied_simulator`). Nama LD = argumen `--name`: `SIMIED1` (`ied-sim-1`), `SIMIED2` (`ied-sim-2`),
+`SIMIED101..120` (`docker-compose.sim20.yml`):
+- LN `XCBR1`: `Pos` (DPC, awal OPEN = 1, bisa dikontrol, sbo-with-enhanced-security)
+- LN `GGIO1`: `IntLo` (SPS, interlock dari GOOSE IED lain)
+- LN `MMXU1`: `Hz`, `PhV`, `A` (MV, `mag.f`, berubah tiap siklus scan; `A` hanya bergerak saat breaker CLOSE)
+- LN `LLN0`: dataset `StatusDS` (5 anggota: `XCBR1.Pos.stVal`, `GGIO1.IntLo.stVal`, `MMXU1.{Hz,PhV,A}.mag.f`)
+  + BRCB `brcb01` (`<LD>/LLN0.BR.brcb01`). Tidak ada `LLN0.Mod`: cek liveness FEP dijawab error, IED tetap dianggap hidup.
+- GOOSE publish & subscribe lewat UDP multicast (tidak butuh root). Semua simulator di satu group multicast, jadi
+  **CLOSE ditolak (`interlock active`) kalau breaker simulator lain sedang CLOSE**.
 
 ### Cara uji
 
@@ -49,11 +54,11 @@ docker compose -f docker-compose.sim.yml ps
 docker compose -f docker-compose.sim.yml logs ied-sim-1
 ```
 
-Cek dari dalam container `dev` (pakai `mms_utility` bawaan libIEC61850):
+Cek dari dalam container `dev` (pakai `browse` dari `tools/iec61850-cli`):
 
 ```powershell
-docker compose -f docker-compose.dev.yml exec dev mms_utility -h ied-sim-1 -i   # identitas server
-docker compose -f docker-compose.dev.yml exec dev mms_utility -h ied-sim-1 -d   # daftar domain (LD)
+docker compose -f docker-compose.dev.yml exec dev browse ied-sim-1 102          # LD, LN, DO, dataset, RCB
+docker compose -f docker-compose.dev.yml exec dev poll ied-sim-1 102 SIMIED1/LLN0.StatusDS
 ```
 
 Dari Windows pakai **IED Explorer**: host `127.0.0.1`, port `10102` (sim-1) atau `10103` (sim-2).
@@ -77,10 +82,10 @@ report, loader mapping) sudah dihapus karena fungsinya sudah ada di FEP.
 | `browse` | Tampilkan model IED: LD → LN → DO (+ atribut & FC), dataset + anggotanya, RCB (`.BR.` buffered, `.RP.` unbuffered). Bahan untuk mengisi `object_reference`, `functional_constraint`, `dataset_reference`, `rcb_reference`. |
 | `poll` | Baca dataset berkala (satu request MMS per dataset), tampilkan nilai yang berubah (deadband) + integrity. Untuk memastikan dataset terbaca dan nilainya masuk akal sebelum dimapping. |
 
-Dijalankan dari container `dev` (butuh libIEC61850 di image itu):
+Dijalankan dari container `dev`:
 
 ```powershell
-# simulator lokal (default host ied-sim-1 port 102)
+# simulator lokal (default host ied-sim-1 port 102; poll default dataset SIMIED1/LLN0.StatusDS)
 docker compose -f docker-compose.dev.yml exec -w /work/tools/iec61850-cli dev cargo run --bin browse
 docker compose -f docker-compose.dev.yml exec -w /work/tools/iec61850-cli dev cargo run --bin poll
 
@@ -147,8 +152,20 @@ Perhatian saat ke IED sungguhan:
   - Daftar hal yang perlu dikonfirmasi ada di header file.
 - [migrations/0002_iec61850_telco_status.sql](migrations/0002_iec61850_telco_status.sql): trigger ke `telco_statuses`
   (perlu `'iec61850s'` ditambahkan ke `sync_telco_status()` di repo backend).
-- [migrations/seed_simulator.sql](migrations/seed_simulator.sql): data contoh untuk `ied-sim-1` (RTU 9001, REPORT)
-  dan `ied-sim-2` (RTU 9002, POLLING). Rentang IOA: 1001.. status, 2001.. measurement, 3001.. kontrol.
+- [migrations/seed_simulator.sql](migrations/seed_simulator.sql): data contoh untuk `ied-sim-1` (RTU 9001, REPORT,
+  RCB `SIMIED1/LLN0.BR.brcb01`) dan `ied-sim-2` (RTU 9002, POLLING). Rentang IOA: 1001.. status, 2001.. measurement,
+  3001.. kontrol. Titik per IED (LD `SIMIED1` / `SIMIED2`, tag `SIM1_...` / `SIM2_...`):
+
+  | IOA | Tag (RTU 9001) | Reference | FC | CDC |
+  |---|---|---|---|---|
+  | 1001 | `SIM1_POS_ST` | `XCBR1.Pos` | ST | DPC |
+  | 1002 | `SIM1_INTLO` | `GGIO1.IntLo` | ST | SPS |
+  | 2001 | `SIM1_HZ` | `MMXU1.Hz` | MX | MV (deadband 0.01) |
+  | 2002 | `SIM1_PHV` | `MMXU1.PhV` | MX | MV (deadband 0.5) |
+  | 2003 | `SIM1_A` | `MMXU1.A` | MX | MV (deadband 0.5) |
+  | 3001 | `SIM1_POS_CO` | `XCBR1.Pos` | CO | DPC |
+- [migrations/seed_sim20.sql](migrations/seed_sim20.sql): 20 IED `ied-sim-101..120` (RTU 9101..9120), hanya RCB
+  `SIMIED1NN/LLN0.BR.brcb01`, tanpa titik (uji koneksi serentak).
 - [src/iec61850/mapping.rs](src/iec61850/mapping.rs): `PointMap`
   - `by_ioa(id_rtu, ioa)` → untuk command
   - `by_reference(id_rtu, ref, fc)` → untuk data masuk; menerima DO/SDO/DA, prefix terpanjang menang
@@ -189,14 +206,14 @@ Field `logging` = timestamp UTC ISO-8601 + isi, key = `id_rtu`:
 | `LOG_DATA_MAX_PER_SEC` | `50` | Batas baris data per IED per detik (counter atomik). Lewat batas: dilewati, detik berikutnya satu baris `[INFO] <n> log data dilewati (batas LOG_DATA_MAX_PER_SEC)`. `0` = tanpa batas |
 
 ```
-2026-11-15T03:04:05.123456Z REPORT RX - RCB: brcbST01, Dataset: DS_ST, Reason: dchg, Entries: 2, SeqNum: 15, EntryID: 0a00000000000000
-2026-11-15T03:04:05.123456Z GI TX - RCB: brcbST01
-2026-11-15T03:04:05.223456Z GI RX - RCB: brcbST01, Entries: 12
-2026-11-15T03:04:06.000000Z POLL RX - Group: simpleIOGenericIO/GGIO1[MX], Elements: 4
-2026-11-15T03:04:07.000000Z CONTROL TX - SELECT SIMIED1LD0/CSWI1.Pos ctlVal=false orIdent=tester
-2026-11-15T03:04:07.050000Z CONTROL RX - SELECT SIMIED1LD0/CSWI1.Pos positive
-2026-11-15T03:04:08.000000Z CONTROL RX - OPERATE SIMIED1LD0/CSWI1.Pos negative AddCause=position-reached
-2026-11-15T03:04:09.000000Z CONTROL RX - CommandTermination SIMIED1LD0/CSWI1.Pos positive
+2026-11-15T03:04:05.123456Z REPORT RX - RCB: brcb01, Dataset: StatusDS, Reason: dchg, Entries: 1, SeqNum: 15, EntryID: 0a00000000000000
+2026-11-15T03:04:05.123456Z GI TX - RCB: brcb01
+2026-11-15T03:04:05.223456Z GI RX - RCB: brcb01, Entries: 5
+2026-11-15T03:04:06.000000Z POLL RX - Group: SIMIED2/MMXU1[MX], Elements: 3
+2026-11-15T03:04:07.000000Z CONTROL TX - SELECT SIMIED1/XCBR1.Pos ctlVal=true orIdent=tester
+2026-11-15T03:04:07.050000Z CONTROL RX - SELECT SIMIED1/XCBR1.Pos positive
+2026-11-15T03:04:08.000000Z CONTROL RX - OPERATE SIMIED1/XCBR1.Pos negative AddCause=position-reached
+2026-11-15T03:04:09.000000Z CONTROL RX - CommandTermination SIMIED1/XCBR1.Pos positive
 ```
 
 - `EntryID` hanya untuk BRCB. Report dengan reason `gi` ditulis sebagai `GI RX`.
@@ -210,7 +227,9 @@ Struktur folder mengikuti `iconics-fep-iec104`:
 src/
   main.rs                muat konfigurasi DB -> 1 thread per IED -> publish; shutdown
   logger.rs              log console + file harian logs/iec61850.YYYY-MM-DD (format sama dengan IEC 104)
-  error.rs               Iec61850Error: Mms { code, msg } (kode IedClientError), InvalidConfiguration, Database, Other
+  lib.rs                 #![forbid(unsafe_code)]: protokol seluruhnya dari iec61850-rs (Rust murni, tanpa FFI)
+  error.rs               Iec61850Error: Mms { kind: MmsKind, msg }, InvalidConfiguration, Database, Other
+                         MmsKind: Timeout / ConnectionLost / NotConnected / ServerResponse(kode) / Protocol / Io
   config/                env Kafka, DB, runtime (nama env sama dengan FEP IEC 104)
   domain/                RtuConfig, Point, PointState, command (CommandAction, CommandReq, ctl_value)
   connection/
@@ -220,23 +239,29 @@ src/
     reconnection.rs      loop reconnect per IED (run_ied)
     gate.rs              batas connect serentak (MAX_CONCURRENT_CONNECTS)
   iec61850/
-    client.rs            koneksi (timeout, IP lokal, OSI), RCB, dataset, variable spec, readObject, control
+    client.rs            koneksi (timeout, IP lokal, OSI), RCB, dataset, variable_spec, read_object, Control
+    reference.rs         referensi ACSI LD/LN.DO.DA + FC <-> nama MMS (domain LD, item LN$FC$DO$DA)
     acquisition.rs       sesi: report + polling, liveness, command; gabung value/q/t per titik
-    callbacks/report.rs  callback report libIEC61850 (EntryID, waktu entri)
+    browse.rs            event BROWSE: LD -> LN -> DO -> FC bertahap, CDC tebakan, info kontrol & RCB
+    callbacks/report.rs  handler report (EntryID, waktu entri, RCB asal)
     mapping.rs           PointMap
     mapper.rs            quality/flag/reason/nilai -> field Kafka
+    traffic.rs           baris RTU_LOGGING REPORT/POLL/GI/CONTROL
   kafka/
     producer.rs          producer
     context.rs           log & error librdkafka -> tracing
     consumer.rs          consumer
     models.rs            DataMessage + pesan status/logging/event (salinan bentuk IEC 104)
     event_handler.rs     pembagi event ke handler (abaikan protocol selain IEC61850)
-    handlers/            rtu_event/ (+ command.rs), master_datapoint, master_rtu_event, manual_set, capture_data_change
+    handlers/            rtu_event/ (mod.rs, command.rs, browse.rs, scl_import.rs), master_datapoint,
+                         master_data_object, master_rtu_event, manual_set, capture_data_change
     publisher/           message_builder.rs: RTU_DATAS selalu, DATAPOINTS jika ada tag & bukan manual set
+    payload_examples.rs  test: docs/examples/*.json harus cocok dengan struct
   repository/            pool.rs, rtu_repository.rs (IED, RCB, mapping), resolver_repository.rs (tag, formula, ...)
   resolver/              SALINAN dari FEP IEC 104 (tag, formula, group, general_action)
   utils/timestamp.rs     waktu pesan (atribut t -> waktu entri report -> jam server)
-  scl.rs + bin/          scl-import (fase 10)
+  scl.rs                 parser SCL: usulan mapping (bin scl_import, fase 10) + katalog event SCL_IMPORT
+  bin/                   scl_import.rs (fase 10), varspec.rs (debug getVariableSpecification satu objek)
 ```
 
 Aturan yang dipakai (hasil konfirmasi):
@@ -277,8 +302,11 @@ Waktu (`time` / `time_desc`): atribut `t` -> waktu entri report (`RTU`) -> jam s
 Shutdown: semua thread IED ditunggu maks `SHUTDOWN_WAIT_SECS` (default 5), lalu `RTU_STATUS=0` dikirim untuk semua IED, baru flush Kafka.
 
 Parameter OSI (`OSI_PARAMS_SIDE` = `none` | `local` | `remote`, default `none`): selain `none`, `ap_title`, `ae_qualifier`,
-`p/s/t_selector` dari `iec61850s` dipasang ke sisi itu. Nilai tidak valid -> default libIEC61850 + ERROR di `RTU_LOGGING`.
+`p/s/t_selector` dari `iec61850s` dipasang ke sisi itu. Nilai tidak valid -> default library + ERROR di `RTU_LOGGING`.
 Saat reload/stop/shutdown, thread IED lama ditunggu berhenti (maks 15 detik) sebelum konek ulang.
+
+`MMS_FULL_STACK` (default `true`): asosiasi MMS lewat Session/Presentation/ACSE lengkap, seperti libIEC61850 dulu dan
+yang diminta IED pihak ketiga. `false` / `0` / `no` hanya untuk peer yang tidak butuh lapisan itu.
 
 ```powershell
 docker compose -f docker-compose.dev.yml exec dev cargo test
@@ -338,7 +366,8 @@ docker compose -f docker-compose.dev.yml exec -w /work dev scripts/uji_konek_ser
 | `RTU_EVENTS` `GI` | GI ke semua RCB; mode polling: siklus polling penuh sekarang, action `GENERAL_INTERROGATION` |
 | `RTU_EVENTS` `CHANNEL` | dicatat (sama dengan IEC 104) |
 | `RTU_EVENTS` `COMMAND` | select / operate / cancel (fase 9) |
-| `RTU_EVENTS` `BROWSE` | browse model IED di thread IED → `IEC61850_BROWSE_RESPONSE` (lihat di bawah) |
+| `RTU_EVENTS` `BROWSE` | browse model IED di thread IED → `IEC61850_BROWSE_RESPONSE` `source: "BROWSE"` (lihat di bawah) |
+| `RTU_EVENTS` `SCL_IMPORT` | file SCL dari `iec61850_scl_files` → katalog model (format BROWSE) → `IEC61850_BROWSE_RESPONSE` `source: "SCL"`, tanpa konek ke IED (lihat di bawah) |
 | `MASTER_DATAPOINT_EVENT` | update TagResolver + restart IED (mapping bisa berubah) |
 | `MASTER_DATA_OBJECT_EVENT` | perbarui group per baris (`id` → initial, id_group), protocol bukan IEC61850 diabaikan, DELETE hanya `id` yang dikenal; tanpa reconnect |
 | `MASTER_RTU_EVENTS` `UPDATE_ID_RTU` | hentikan id lama, jalankan id baru |
@@ -350,7 +379,8 @@ Uji (di kantor, Postgres + Kafka dev):
 1. `cargo run` → `RTU_STATUS` berisi `{"ip_address":"system","id_rtu":0,...,"status":1}` lalu status 1 untuk RTU 9001 & 9002.
 2. `docker compose -f docker-compose.sim.yml stop ied-sim-1` → status 0 RTU 9001 + log `koneksi MMS terputus` di `RTU_LOGGING`.
 3. `docker compose -f docker-compose.sim.yml start ied-sim-1` → status 1 lagi dalam ±`reconnect_time_ms`.
-4. Kirim ke `RTU_EVENTS`: `{"event":"GI","protocol":"IEC61850","ip_address":"ied-sim-1","id_rtu":9001}` → data `GENERAL_INTERROGATION`.
+4. Kirim ke `RTU_EVENTS`: `{"event":"GI","protocol":"IEC61850","ip_address":"ied-sim-1","id_rtu":9001}` → data `GENERAL_INTERROGATION`
+   untuk IOA 1001, 1002, 2001..2003 (isi `StatusDS`).
 5. Kirim `{"event":"STATE","protocol":"IEC61850","ip_address":"ied-sim-1","id_rtu":9001,"state_rtu":false}` → status 0, tidak reconnect.
 6. Kirim event yang sama dengan `"protocol":"IEC104"` → harus diabaikan.
 
@@ -363,9 +393,12 @@ per LN + FC. Kode: [src/iec61850/browse.rs](src/iec61850/browse.rs).
 Respons ke `IEC61850_BROWSE_RESPONSE` (key = `key`):
 
 ```json
-{"key":"k1","id_rtu":9001,"status":"SUCCESS","message":"152 objek","part":1,"total_parts":1,
- "objects":[{"object_reference":"simpleIOGenericIO/GGIO1.SPCSO1","fc":"ST","cdc":"SPC"}]}
+{"key":"k1","id_rtu":9001,"status":"SUCCESS","source":"BROWSE","message":"6 objek, 1 RCB",
+ "objects":[{"object_reference":"SIMIED1/XCBR1.Pos","fc":"ST","cdc":"DPC"}, ...],"rcbs":[...],"errors":[],
+ "part":1,"total_parts":1}
 ```
+
+(Dipotong. Skema lengkap dan urutan field: [docs/KAFKA_PAYLOADS.md](docs/KAFKA_PAYLOADS.md#37-iec61850_browse_response).)
 
 - IED tidak terkoneksi / thread tidak jalan → `FAILED`, `"IED tidak terkoneksi"`, `objects: []`.
 - Lebih dari ~900 KB → beberapa pesan, `part` 1..`total_parts` (key sama).
@@ -387,6 +420,29 @@ Respons ke `IEC61850_BROWSE_RESPONSE` (key = `key`):
   docker compose -f docker-compose.dev.yml exec -e MMS_MAX_PDU_SIZE=65000 -w /work dev cargo run --bin varspec -- 192.168.212.14 102 BaselineLD0/XSWI1.Pos CO CF
   ```
 
+### Event `SCL_IMPORT`
+
+Payload: `{"event":"SCL_IMPORT","protocol":"IEC61850","id_rtu":9001,"key":"scl-9001-<uuid>","id_scl_file":"<uuid>","ied_name":null}`.
+Kode: [src/kafka/handlers/rtu_event/scl_import.rs](src/kafka/handlers/rtu_event/scl_import.rs), parser `catalog` di [src/scl.rs](src/scl.rs).
+
+- File SCL (ICD/CID/SCD) disimpan backend di `iec61850_scl_files` (tabel backend, tanpa trigger CDC). FEP membaca
+  `file_name, content, ied_name, is_deleted` per `id` + `id_rtu`, lalu mengirim katalog model IED ke
+  `IEC61850_BROWSE_RESPONSE` dengan format yang sama dengan BROWSE (`source: "SCL"`, tambahan `file_name`, `id_scl_file`,
+  `ied`, `config_revs`).
+- **Tidak** konek / menulis ke IED, tidak menyentuh polling, RCB, atau `RTU_STATUS`: jalan walau RTU OFF / tidak berjalan.
+  FEP juga tidak menulis tabel konfigurasi (mapping dihitung backend).
+- `cdc` diambil dari DOType apa adanya (ENS/ENC tetap ENS/ENC, beda dengan BROWSE). `rcbs` per instance ReportControl
+  dengan `conf_rev`, `buf_tm_ms`, `opt_flds` (hanya ada di SCL), `rpt_ena` = `null`.
+- SCD berisi beberapa IED tanpa `ied_name` → `FAILED` `Pilih IED` + daftar `ied_names`.
+- `key` yang sama dalam 10 menit terakhir → event diabaikan (hanya log).
+
+| Env | Default | Arti |
+|---|---|---|
+| `SCL_IMPORT_TIMEOUT_MS` | `60000` | Batas total baca DB + parsing → `FAILED` `Import SCL timeout` |
+| `SCL_MAX_BYTES` | `20971520` (20 MB) | `content` lebih besar → `FAILED` `File SCL terlalu besar` (tidak ditarik dari DB) |
+
+Detail field, contoh sukses/gagal, dan daftar pesan error: [docs/KAFKA_PAYLOADS.md](docs/KAFKA_PAYLOADS.md#scl_import).
+
 ## Fase 9 — Command (select / operate / cancel)
 
 > Ditulis **tanpa uji ke Kafka/Postgres**. Yang bisa diuji sekarang: `cargo test`, `cargo clippy`.
@@ -394,7 +450,7 @@ Respons ke `IEC61850_BROWSE_RESPONSE` (key = `key`):
 [src/kafka/handlers/rtu_event/command.rs](src/kafka/handlers/rtu_event/command.rs) + [src/domain/command.rs](src/domain/command.rs) + `Control` di [src/iec61850/client.rs](src/iec61850/client.rs).
 
 Alur: event `COMMAND` di `RTU_EVENTS` → cari IED (`id_rtu` atau IP) → job dikirim ke thread IED →
-`(id_rtu, ioa)` → titik `FC = CO` → `ControlObjectClient` (di-cache per IOA selama sesi) → respons ke `RTU_COMMAND`.
+`(id_rtu, ioa)` → titik `FC = CO` → `Control` di `client.rs` (di-cache per IOA selama sesi) → respons ke `RTU_COMMAND`.
 
 | `action` | IEC 61850 |
 |---|---|
@@ -411,9 +467,9 @@ Alur: event `COMMAND` di `RTU_EVENTS` → cari IED (`id_rtu` atau IP) → job di
 - `CONTROL_PRECHECK_POSITION=true`: sebelum SELECT titik DPC, `stVal` & `q` DO kontrol dibaca; posisi 00/11 atau q invalid →
   ditolak `posisi tidak valid di IED (...)` tanpa dikirim ke perangkat.
 - `CONTROL_DEBUG=true`: log ringkas struktur yang dikirim (ctlModel, ctlVal, origin, ctlNum, Check) dan AddCause yang diterima.
-- libIEC61850 di [native/](native/) **dipatch** (Cancel ctlVal, LastApplError INTEGER/UNSIGNED; lihat
-  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)): image dev & produksi harus di-build ulang
-  (`docker compose -f docker-compose.dev.yml build dev`).
+- Dua perilaku yang dulu butuh patch libIEC61850 (Cancel ctlVal walau SELECT ditolak, LastApplError
+  bertipe INTEGER maupun UNSIGNED) sekarang bawaan `iec61850-rs`, masing-masing dengan test
+  (lihat [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 - `interlock_check` / `synchro_check` dari `iec61850_command_formulas` (join `id_master_datapoint`, `is_deleted = false`; tanpa baris = false).
 - IOA dari field `ioa`, atau dari akhiran tag `NAMA_123` (sama dengan IEC 104).
 - Nilai (`value` boleh integer, float, atau string angka): `SPC` value≠0 → true; `INC`/`ENC` bilangan bulat; **`DPC` 2 → CLOSE (true), 1 → OPEN (false)** (default, dibalik dengan env `DPC_CLOSE_VALUE=1`) — pemetaan standar DCS IEC 104,
@@ -423,14 +479,20 @@ Alur: event `COMMAND` di `RTU_EVENTS` → cari IED (`id_rtu` atau IP) → job di
   event: SELECT|OPERATE|CANCEL, status: active|inactive, msg, key, time}`, key = `key` payload.
 - Hasil command juga dicatat ke `RTU_LOGGING`.
 
-Uji (simulator: semua `SPCSO` = direct-with-normal-security; seed: IOA 3001..3004 = `SPCSO1..4` kontrol):
+Uji (simulator: `XCBR1.Pos` = DPC sbo-with-enhanced-security, awal OPEN; seed: IOA 3001 = `Pos` kontrol,
+IOA 1001 = `Pos` status). SBO: kirim `SELECT_RTU` dulu, lalu `OPERATE_RTU` dengan value yang sama:
 
 ```json
 {"event":"COMMAND","protocol":"IEC61850","ip_address":"ied-sim-1",
- "data":{"action":"OPERATE_RTU","ioa":3001,"value":1,"type":"SPC","id_rtu":9001,"key":"uji_on","user":"operator1"}}
+ "data":{"action":"SELECT_RTU","ioa":3001,"value":2,"type":"DPC","id_rtu":9001,"key":"uji_close_sel","user":"operator1"}}
+{"event":"COMMAND","protocol":"IEC61850","ip_address":"ied-sim-1",
+ "data":{"action":"OPERATE_RTU","ioa":3001,"value":2,"type":"DPC","id_rtu":9001,"key":"uji_close_op","user":"operator1"}}
 ```
-→ `RTU_COMMAND` status `active`, lalu `RTU_DATAS` IOA 1001 (`SPCSO1` status) `DATA_CHANGE` value 1.
-Ulangi dengan `"value":0` → value 0. IOA yang bukan titik kontrol (mis. 1001) → status `inactive`.
+→ `RTU_COMMAND` `SELECT` lalu `OPERATE` status `active` (OPERATE menunggu `CommandTermination`), lalu `RTU_DATAS`
+IOA 1001 `DATA_CHANGE` value 2 (CLOSE). Ulangi dengan `"value":1` → OPEN (value 1).
+- Breaker `ied-sim-2` sedang CLOSE → OPERATE CLOSE ditolak simulator (`interlock active`, interlock GOOSE), status `inactive`.
+- `CANCEL_RTU` sesudah SELECT → `RTU_COMMAND` `CANCEL` status `active`, posisi tidak berubah.
+- IOA yang bukan titik kontrol (mis. 1001) → status `inactive`.
 
 ## Fase 10 — Import SCL → mapping + IOA otomatis
 
@@ -447,20 +509,21 @@ Ulangi dengan `"value":0` → value 0. IOA yang bukan titik kontrol (mis. 1001) 
 - SCD berisi banyak IED → sebutkan nama IED.
 
 ```powershell
-# image dev perlu di-build ulang sekali (file CID simulator disalin ke image)
 docker compose -f docker-compose.dev.yml up -d --build dev
 docker compose -f docker-compose.dev.yml exec dev cargo test scl
-docker compose -f docker-compose.dev.yml exec dev cargo run --bin scl_import -- /usr/local/share/libiec61850/simpleIO_direct_control.cid 9001
+docker compose -f docker-compose.dev.yml exec dev cargo run --bin scl_import -- tests/fixtures/scl/baseline_1ied.cid 9001
 ```
 
-Hasil yang diharapkan untuk simulator: **22 titik** (14 status, 4 measurement, 4 kontrol `SPCSO1..4`), 6 RCB,
-file `simpleIO_direct_control.9001.sql` dan `.csv` muncul di root repo (keduanya di-ignore git).
+Hasil yang diharapkan untuk fixture `baseline_1ied.cid`: **7 titik** (3 status, 2 measurement,
+2 kontrol), 2 RCB (instance pertama tiap ReportControl), file `baseline_1ied.9001.sql` dan `.csv`
+muncul di root repo (keduanya di-ignore git). Untuk ICD/CID IED sebenarnya, ganti path file-nya.
 
 ## Deploy — Dockerfile produksi + Kubernetes
 
 > Uji beban 100 IED (fase 11) **ditunda** sampai service simulator siap.
 
-- [Dockerfile](Dockerfile): build libIEC61850 v1.6.2.1 (statis, tanpa examples) + `cargo build --release`,
+- [Dockerfile](Dockerfile): `cargo build --release` (build context satu tingkat di atas folder ini,
+  karena `iec61850-rs` dipakai sebagai path dependency),
   runtime `debian:bookworm-slim`, user non-root dengan `cap_net_raw` (ping).
 - [kubernetes/](kubernetes/) — pola `kubernetes/232` FEP IEC 104:
   - `statefulset.yaml`: **1 replika** (tidak boleh 2 pod konek ke IED yang sama), root + `NET_RAW` seperti IEC 104,

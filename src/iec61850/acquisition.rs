@@ -1,31 +1,33 @@
 //! Akuisisi data per IED: report (RCB) dan/atau polling (LN + FC), lalu publish per titik.
 //!
-//! Satu thread OS per IED (fungsi libIEC61850 blocking). Report datang dari thread penerima
-//! libIEC61850 lewat callback.
+//! Satu thread OS per IED (fungsi `client.rs` blocking). Report datang dari thread runtime yang
+//! membaca socket MMS, lewat handler yang dipasang `setup_rcb`.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use iec61850_model::{ControlModel, FunctionalConstraint as Fc, Quality, Validity, Value as MmsValue};
+use iec61850_mms::typed::TypedData;
+use tokio::runtime::Handle;
 use tracing::{error, info, warn};
 
-use super::client::{
-    control_model_from_str, fc_from_str, fc_name, is_connection_error, osi_params, ConnectParams, Control, Ied, OsiParams,
-    OwnedValue, Rcb, RcbSettings, Spec,
-};
-use super::callbacks::report::{on_report, ReportCtx};
-use super::mapper::{mms_quality, mms_time, mms_to_json};
-use super::mapping::split_fc;
-use crate::connection::ConnectGate;
 use super::browse::{ctl_model_name, BrowseJob, BrowseOptions, BrowseResult};
+use super::callbacks::report::ReportCtx;
+use super::client::{
+    control_model_from_str, ctl_bool, ctl_float, ctl_int32, ctl_tcmd, element_count, fc_name,
+    osi_params, ConnectParams, Control, Ied, OsiParams, Rcb, RcbSettings, Spec,
+};
+use super::mapper::quality_flag;
+use super::mapping::split_fc;
+use super::reference::parse_fc;
 use super::traffic::{self, TrafficLog};
+use crate::connection::ConnectGate;
 use crate::domain::{ctl_value, CommandAction, CommandJob, CommandReq, CtlVal, Point, PointState, RtuConfig};
-use crate::error::Result;
-use crate::ffi;
+use crate::error::{MmsKind, Result};
 use crate::kafka::publisher::{Origin, Publisher};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,7 +42,7 @@ struct Pick {
     point: usize,
     part: Part,
     /// None = nilai anggota itu sendiri; Some = path child format MMS (`mag$f`)
-    path: Option<CString>,
+    path: Option<String>,
 }
 
 /// Rencana decode untuk satu anggota (reference + FC). Dibuat sekali saat setup.
@@ -120,14 +122,14 @@ fn build_plan(ied: &Ied, points: &[Point], member_ref: &str, fc: &str) -> Result
         for (part, attr) in [(Part::Value, p.value_attribute.as_str()), (Part::Quality, "q"), (Part::Time, "t")] {
             let target = format!("{}.{attr}", p.object_reference);
             if let Some(path) = relative_path(member_ref, &target) {
-                let path = path.map(|s| CString::new(s).map_err(|_| "path mengandung NUL".to_string())).transpose()?;
                 picks.push(Pick { point: i, part, path });
             }
         }
     }
     // Spec hanya perlu kalau ada bagian yang harus diambil dari dalam struktur.
     let spec = if picks.iter().any(|p| p.path.is_some()) {
-        Some(ied.variable_spec(member_ref, fc_from_str(fc)?)?)
+        let fc = parse_fc(fc).ok_or_else(|| format!("FC tidak dikenal: {fc}"))?;
+        Some(ied.variable_spec(member_ref, &fc)?)
     } else {
         None
     };
@@ -135,28 +137,26 @@ fn build_plan(ied: &Ied, points: &[Point], member_ref: &str, fc: &str) -> Result
 }
 
 /// Tulis bagian-bagian titik dari `value` ke `state`. Kembalikan indeks titik yang tersentuh.
-///
-/// # Safety
-/// `value` harus MmsValue valid sesuai tipe anggota ini.
-pub(crate) unsafe fn decode(plan: &MemberPlan, value: *mut ffi::MmsValue, points: &[Point], state: &mut [PointState], touched: &mut Vec<usize>) {
+pub(crate) fn decode(
+    plan: &MemberPlan,
+    value: &TypedData,
+    points: &[Point],
+    state: &mut [PointState],
+    touched: &mut Vec<usize>,
+) {
     for pick in &plan.picks {
         let v = match (&pick.path, &plan.spec) {
-            (None, _) => value,
-            // SAFETY: value sesuai spec (syarat pemanggil)
-            (Some(path), Some(spec)) => unsafe { spec.child(value, path) },
+            (None, _) => Some(value),
+            (Some(path), Some(spec)) => spec.child(value, path),
+            // Tanpa deskripsi tipe, nama komponen tidak diketahui: anggota ini dilewati.
             (Some(_), None) => continue,
         };
-        if v.is_null() {
-            continue;
-        }
+        let Some(v) = v else { continue };
         let s = &mut state[pick.point];
-        // SAFETY: v child valid dari value
-        unsafe {
-            match pick.part {
-                Part::Value => s.value = mms_to_json(v, &points[pick.point].cdc),
-                Part::Quality => s.q = mms_quality(v),
-                Part::Time => s.t = mms_time(v),
-            }
+        match pick.part {
+            Part::Value => s.value = super::mapper::value_to_json(v, &points[pick.point].cdc),
+            Part::Quality => s.q = super::mapper::value_quality(v),
+            Part::Time => s.t = super::mapper::value_time(v),
         }
         if !touched.contains(&pick.point) {
             touched.push(pick.point);
@@ -253,8 +253,8 @@ impl RtuCtx {
 }
 
 struct PollGroup {
-    reference: CString,
-    fc: ffi::FunctionalConstraint,
+    reference: String,
+    fc: Fc,
     plan: MemberPlan,
 }
 
@@ -300,25 +300,25 @@ pub fn config_warnings(ctx: &RtuCtx, use_report: bool) -> Vec<String> {
 }
 
 /// Satu sesi koneksi.
-pub(crate) fn session(ctx: &Arc<RtuCtx>, rx: &Receiver<Ctl>) -> Result<End> {
+pub(crate) fn session(ctx: &Arc<RtuCtx>, rx: &Receiver<Ctl>, runtime: &Handle) -> Result<End> {
     let r = &ctx.rtu;
     let producer = &ctx.publisher.producer;
-    // Dideklarasikan SEBELUM `ied` -> di-drop SESUDAH koneksi ditutup, jadi callback tidak
-    // pernah memegang ReportCtx yang sudah dibebaskan.
-    let mut report_ctxs: Vec<Box<ReportCtx>> = Vec::new();
+    // Handler report memegang Arc, bukan pointer mentah: tidak ada lagi urutan drop yang harus
+    // dijaga antara ReportCtx dan koneksi.
+    let mut report_ctxs: Vec<Arc<ReportCtx>> = Vec::new();
     let ied = {
         let _permit = ctx.gate.acquire();
         if ctx.stopping.load(Ordering::SeqCst) {
             return Ok(End::Stopped);
         }
-        Ied::connect(&ConnectParams {
+        Ied::connect_on(&ConnectParams {
             host: &r.ip_address,
             port: r.port,
             local_ip: Some(r.local_ip_address.as_str()),
             connect_timeout_ms: r.connect_timeout_ms,
             request_timeout_ms: r.request_timeout_ms,
             osi: ctx.osi.as_ref(),
-        })?
+        }, runtime.clone())?
     };
     ctx.connected.store(true, Ordering::SeqCst);
     producer.send_status(&r.ip_address, r.id_rtu, 1);
@@ -361,7 +361,8 @@ pub(crate) fn session(ctx: &Arc<RtuCtx>, rx: &Receiver<Ctl>) -> Result<End> {
         keys.dedup();
         for (ln, fc) in keys {
             let group = build_plan(&ied, &ctx.points, &ln, &fc).and_then(|plan| {
-                Ok(PollGroup { reference: CString::new(ln.clone()).map_err(|_| "NUL")?, fc: fc_from_str(&fc)?, plan })
+                let constraint = parse_fc(&fc).ok_or_else(|| format!("FC tidak dikenal: {fc}"))?;
+                Ok(PollGroup { reference: ln.clone(), fc: constraint, plan })
             });
             match group {
                 Ok(g) => groups.push(g),
@@ -377,7 +378,7 @@ pub(crate) fn session(ctx: &Arc<RtuCtx>, rx: &Receiver<Ctl>) -> Result<End> {
     // Liveness: tanpa request sukses / report selama LIVENESS_SECS -> baca LLN0.Mod.stVal.
     // Koneksi bisa mati tapi getState() tetap CONNECTED (lihat docs/CATATAN_TERBUKA.md).
     let liveness = Duration::from_secs(r.liveness_secs);
-    let probe_ref = probe_reference(&ctx.points, &ctx.rcbs).and_then(|s| CString::new(s).ok());
+    let probe_ref = probe_reference(&ctx.points, &ctx.rcbs);
 
     let gi_every = gi_every(r.general_interrogation_interval);
     let interval = Duration::from_millis(r.poll_interval_ms);
@@ -432,7 +433,7 @@ pub(crate) fn session(ctx: &Arc<RtuCtx>, rx: &Receiver<Ctl>) -> Result<End> {
         if !ied.lost() && (poll_timed_out || ied.idle() >= liveness) {
             let reason = if poll_timed_out { "polling timeout".to_string() } else { format!("tidak ada respons IED {}s", liveness.as_secs()) };
             let result = match &probe_ref {
-                Some(probe) => ied.probe(probe).map_err(|e| format!("cek {probe:?} gagal: {e}")),
+                Some(probe) => ied.probe(probe).map_err(|e| format!("cek {probe} gagal: {e}")),
                 None if poll_timed_out => Err("tidak ada target cek liveness".to_string()),
                 None => Ok(()),
             };
@@ -514,28 +515,35 @@ fn send_gi(ied: &Ied, ctx: &RtuCtx, rcb: &Rcb) {
 /// Jalankan select/operate/cancel di thread IED. Objek kontrol di-cache per IOA selama sesi,
 /// supaya SELECT dan OPERATE yang datang terpisah memakai objek (ctlNum) yang sama.
 /// false = tidak ada request MMS: SELECT pada ctlModel direct (operate langsung tanpa select).
-fn sends_request(action: CommandAction, model: ffi::ControlModel) -> bool {
-    !(action == CommandAction::Select && matches!(model, ffi::CONTROL_MODEL_DIRECT_NORMAL | ffi::CONTROL_MODEL_DIRECT_ENHANCED))
+fn sends_request(action: CommandAction, model: ControlModel) -> bool {
+    !(action == CommandAction::Select
+        && matches!(
+            model,
+            ControlModel::DirectNormal | ControlModel::DirectEnhanced
+        ))
 }
 
 /// stVal (Dbpos) & q DO kontrol, untuk CONTROL_PRECHECK_POSITION. Gagal baca -> None (tidak memblok command).
-fn read_position(ied: &Ied, ctx: &RtuCtx, reference: &str) -> (Option<i32>, Option<u16>) {
-    let read = |attr: &str| {
-        let c = CString::new(format!("{reference}.{attr}")).ok()?;
-        match ied.read_object(&c, ffi::IEC61850_FC_ST) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                warn!(id_rtu = ctx.rtu.id_rtu, "precheck posisi: baca {reference}.{attr} gagal: {e}");
-                None
-            }
+fn read_position(ied: &Ied, ctx: &RtuCtx, reference: &str) -> (Option<i32>, Option<Quality>) {
+    let read = |attr: &str| match ied.read_object(&format!("{reference}.{attr}"), &Fc::Status) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            warn!(
+                id_rtu = ctx.rtu.id_rtu,
+                "precheck posisi: baca {reference}.{attr} gagal: {e}"
+            );
+            None
         }
     };
-    (read("stVal").and_then(|v| v.dbpos()), read("q").and_then(|v| v.quality()))
+    (
+        read("stVal").as_ref().and_then(super::client::dbpos),
+        read("q").as_ref().and_then(super::client::quality),
+    )
 }
 
 /// Posisi tidak valid = q invalid atau stVal 00 (intermediate) / 11 (bad-state). Nilai yang tidak terbaca tidak memblok.
-fn check_position(stval: Option<i32>, q: Option<u16>) -> std::result::Result<(), String> {
-    let invalid = q.is_some_and(|q| q & 0b11 == ffi::QUALITY_VALIDITY_INVALID as u16);
+fn check_position(stval: Option<i32>, q: Option<Quality>) -> std::result::Result<(), String> {
+    let invalid = q.is_some_and(|q| q.validity == Validity::Invalid);
     if !invalid && !matches!(stval, Some(0 | 3)) {
         return Ok(());
     }
@@ -546,7 +554,7 @@ fn check_position(stval: Option<i32>, q: Option<u16>) -> std::result::Result<(),
         Some(3) => "11 (bad-state)",
         _ => "tidak terbaca",
     };
-    let q = q.map_or_else(|| "tidak terbaca".to_string(), |q| super::mapper::quality_flag(Some(q), None));
+    let q = q.map_or_else(|| "tidak terbaca".to_string(), |q| quality_flag(Some(&q), None));
     Err(format!("posisi tidak valid di IED (stVal={pos}, q={q}), SELECT tidak dikirim"))
 }
 
@@ -567,7 +575,7 @@ fn execute_command(ied: &Ied, ctx: &RtuCtx, controls: &mut HashMap<i32, Control>
     let ctl = match controls.entry(req.ioa) {
         Entry::Occupied(e) => e.into_mut(),
         Entry::Vacant(e) => {
-            let ctl = Control::create(ied, &p.object_reference)?;
+            let mut ctl = Control::create(ied, &p.object_reference)?;
             if let Some(m) = p.ctl_model.as_deref().and_then(control_model_from_str) {
                 ctl.set_control_model(m);
             }
@@ -581,7 +589,7 @@ fn execute_command(ied: &Ied, ctx: &RtuCtx, controls: &mut HashMap<i32, Control>
     let r = &p.object_reference;
     // Validasi SEBELUM baris CONTROL TX: TX hanya ditulis kalau benar-benar ada request ke IED.
     let model = ctl.control_model();
-    if model == ffi::CONTROL_MODEL_STATUS_ONLY {
+    if model == ControlModel::StatusOnly {
         return Err(control_rejected(ctx, action, r, "ctlModel status-only, tidak bisa dikontrol".into()));
     }
     let val = match req.action {
@@ -602,15 +610,15 @@ fn execute_command(ied: &Ied, ctx: &RtuCtx, controls: &mut HashMap<i32, Control>
             return Err(control_rejected(ctx, action, r, e));
         }
     }
-    let owned = val.map(|v| match v {
-        CtlVal::Bool(b) => OwnedValue::boolean(b),
-        CtlVal::Int(i) => OwnedValue::int32(i),
-        CtlVal::Float(f) => OwnedValue::float(f),
-        CtlVal::Tcmd(t) => OwnedValue::tcmd(t),
+    let owned: Option<MmsValue> = val.map(|v| match v {
+        CtlVal::Bool(b) => ctl_bool(b),
+        CtlVal::Int(i) => ctl_int32(i),
+        CtlVal::Float(f) => ctl_float(f),
+        CtlVal::Tcmd(t) => ctl_tcmd(t),
     });
     let ctl_text = val.map(traffic::ctl_val_text);
     if ctx.rtu.control_debug {
-        let sbo = matches!(model, ffi::CONTROL_MODEL_SBO_NORMAL | ffi::CONTROL_MODEL_SBO_ENHANCED);
+        let sbo = matches!(model, ControlModel::SboNormal | ControlModel::SboEnhanced);
         let increments = match req.action {
             CommandAction::Select => true,
             CommandAction::Operate => !sbo,
@@ -619,7 +627,7 @@ fn execute_command(ied: &Ied, ctx: &RtuCtx, controls: &mut HashMap<i32, Control>
         info!(
             id_rtu = ctx.rtu.id_rtu,
             "CONTROL DEBUG {action} {r}: ctlModel={} ctlVal={} origin{{orCat={or_cat}, orIdent={}}} ctlNum={} Check{{interlock={}, synchro={}}} Test=false",
-            ctl_model_name(model as i64),
+            ctl_model_name(i64::from(model.code())),
             ctl_text.as_deref().unwrap_or("(nilai SELECT terakhir)"),
             req.or_ident,
             ctl.next_ctl_num(increments),
@@ -632,7 +640,9 @@ fn execute_command(ied: &Ied, ctx: &RtuCtx, controls: &mut HashMap<i32, Control>
     let sent = match (req.action, &owned) {
         (CommandAction::Select, Some(v)) => ctl.select(v).map(|()| false),
         (CommandAction::Operate, Some(v)) => ctl.operate(v),
-        (CommandAction::Cancel, _) => ctl.cancel().map(|()| false),
+        // Cancel membawa ctlVal yang sama dengan SELECT terakhir; payload CANCEL
+        // tidak punya value, jadi dipakai nilai yang dicatat objek kontrol.
+        (CommandAction::Cancel, _) => ctl.cancel(&ctl.last_ctl_val()).map(|()| false),
         (_, None) => Err("value wajib diisi".into()),
     };
     // CONTROL RX hanya untuk jawaban IED (bukan timeout / koneksi putus)
@@ -668,8 +678,13 @@ fn execute_command(ied: &Ied, ctx: &RtuCtx, controls: &mut HashMap<i32, Control>
 
 /// Setup RCB ke-`i` + log. Gagal pertama: WARN ke RTU_LOGGING. Percobaan ulang yang gagal hanya
 /// di log lokal (supaya RTU_LOGGING tidak banjir); yang berhasil: INFO ke RTU_LOGGING.
-#[allow(clippy::vec_box)] // lihat setup_rcb
-fn try_setup_rcb(ied: &Ied, ctx: &Arc<RtuCtx>, i: usize, out: &mut Vec<Box<ReportCtx>>, retry: bool) -> Option<Rcb> {
+fn try_setup_rcb(
+    ied: &Ied,
+    ctx: &Arc<RtuCtx>,
+    i: usize,
+    out: &mut Vec<Arc<ReportCtx>>,
+    retry: bool,
+) -> Option<Rcb> {
     let r = &ctx.rtu;
     let (rcb_ref, settings) = &ctx.rcbs[i];
     let producer = &ctx.publisher.producer;
@@ -716,10 +731,13 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect()
 }
 
-// Box WAJIB: callback C memegang pointer mentah ke ReportCtx. Tanpa Box, Vec memindahkan
-// elemen saat realokasi dan pointer itu jadi menggantung (use-after-free).
-#[allow(clippy::vec_box)]
-fn setup_rcb(ied: &Ied, ctx: &Arc<RtuCtx>, rcb_ref: &str, settings: &RcbSettings, out: &mut Vec<Box<ReportCtx>>) -> Result<Rcb> {
+fn setup_rcb(
+    ied: &Ied,
+    ctx: &Arc<RtuCtx>,
+    rcb_ref: &str,
+    settings: &RcbSettings,
+    out: &mut Vec<Arc<ReportCtx>>,
+) -> Result<Rcb> {
     let rcb = Rcb::read(ied, rcb_ref)?;
     let ds = settings.dataset.clone().or_else(|| rcb.dataset()).ok_or("RCB tidak punya dataset")?;
     let mut members = Vec::new();
@@ -730,23 +748,20 @@ fn setup_rcb(ied: &Ied, ctx: &Arc<RtuCtx>, rcb_ref: &str, settings: &RcbSettings
     let mapped = members.iter().filter(|m| !m.picks.is_empty()).count();
     info!(id_rtu = ctx.rtu.id_rtu, "RCB {rcb_ref}: dataset {ds}, {} anggota, {mapped} termapping", members.len());
 
-    let rc = Box::new(ReportCtx {
+    let rc = Arc::new(ReportCtx {
         rtu: Arc::clone(ctx),
         rcb_ref: rcb_ref.to_string(),
         dataset: ds,
         members,
         alive: ied.liveness(),
     });
-    let param = &*rc as *const ReportCtx as *mut c_void;
-    out.push(rc);
-    // SAFETY: ReportCtx di heap, hidup sampai setelah `ied` di-drop (lihat session()).
-    unsafe { rcb.install_handler(ied, Some(on_report), param) };
+    out.push(Arc::clone(&rc));
+    rcb.install_handler(ied, move |report| rc.on_report(report));
     if rcb.is_buffered() {
         resume_from_entry_id(ied, ctx, &rcb);
     }
     if let Err(e) = rcb.enable(ied, settings, ctx.rtu.brcb_resv_tms_secs) {
-        // Lepas handler dulu, baru buang ReportCtx-nya: setelah uninstall tidak ada callback
-        // yang memegang pointer ini. Tanpa ini tiap percobaan ulang menumpuk satu ReportCtx.
+        // Tanpa ini tiap percobaan ulang menumpuk satu ReportCtx.
         rcb.uninstall_handler(ied);
         out.pop();
         return Err(e);
@@ -754,19 +769,24 @@ fn setup_rcb(ied: &Ied, ctx: &Arc<RtuCtx>, rcb_ref: &str, settings: &RcbSettings
     Ok(rcb)
 }
 
+/// Hasil `read_until_stuck`: yang berhasil (beserta indeksnya), dan tempat berhentinya.
+pub type ReadsUntilStuck<T> = (Vec<(usize, T)>, Option<(usize, MmsKind)>);
+
 /// Baca `n` grup polling berurutan. Berhenti di TIMEOUT / error koneksi pertama: IED yang hang
 /// membuat setiap grup berikutnya menunggu request_timeout_ms juga (20 grup = 20x).
 /// Error lain (mis. objek tidak ada) hanya melewati grup itu.
 /// Kembalikan hasil yang berhasil + (indeks, error) tempat berhenti.
 pub fn read_until_stuck<T>(
     n: usize,
-    mut read: impl FnMut(usize) -> std::result::Result<T, ffi::IedClientError>,
-) -> (Vec<(usize, T)>, Option<(usize, ffi::IedClientError)>) {
+    mut read: impl FnMut(usize) -> std::result::Result<T, MmsKind>,
+) -> ReadsUntilStuck<T> {
     let mut ok = Vec::new();
     for i in 0..n {
         match read(i) {
             Ok(v) => ok.push((i, v)),
-            Err(e) if e == ffi::IED_ERROR_TIMEOUT || is_connection_error(e) => return (ok, Some((i, e))),
+            Err(e) if e == MmsKind::Timeout || e.is_connection_error() => {
+                return (ok, Some((i, e)))
+            }
             Err(_) => {}
         }
     }
@@ -799,30 +819,38 @@ fn poll_cycle(ied: &Ied, ctx: &RtuCtx, groups: &[PollGroup], sent: &mut [Option<
     // tidak tertahan selama request berjalan.
     let (values, stuck) = read_until_stuck(groups.len(), |i| {
         if ied.lost() {
-            return Err(ffi::IED_ERROR_CONNECTION_LOST);
+            return Err(MmsKind::ConnectionLost);
         }
         let g = &groups[i];
-        ied.read_object(&g.reference, g.fc).map_err(|e| {
+        ied.read_object(&g.reference, &g.fc).map_err(|e| {
             if !e.is_timeout() {
-                warn!(id_rtu, "polling {:?} gagal: {e}", g.reference);
+                warn!(id_rtu, "polling {} gagal: {e}", g.reference);
             }
-            e.code().unwrap_or(ffi::IED_ERROR_UNKNOWN)
+            e.kind().unwrap_or(MmsKind::Protocol)
         })
     });
-    let timed_out = matches!(stuck, Some((_, e)) if e == ffi::IED_ERROR_TIMEOUT);
+    let timed_out = matches!(stuck, Some((_, e)) if e == MmsKind::Timeout);
     if let Some((i, _)) = stuck.filter(|_| timed_out) {
         // WARN sekali per siklus, bukan per grup
         let skipped = groups.len() - i - 1;
-        warn!(id_rtu, "polling {:?} timeout, {skipped} grup sisa dilewati; cek liveness sekarang", groups[i].reference);
+        warn!(
+            id_rtu,
+            "polling {} timeout, {skipped} grup sisa dilewati; cek liveness sekarang",
+            groups[i].reference
+        );
     }
 
     let Ok(mut state) = ctx.state.lock() else { return timed_out };
     let mut touched = Vec::new();
     for (i, v) in &values {
         let g = &groups[*i];
-        ctx.log_data(|| traffic::poll_rx(&format!("{}[{}]", g.reference.to_string_lossy(), fc_name(g.fc)), v.element_count()));
-        // SAFETY: nilai hasil readObject sesuai spec LN+FC yang sama
-        unsafe { decode(&g.plan, v.as_ptr(), &ctx.points, &mut state, &mut touched) };
+        ctx.log_data(|| {
+            traffic::poll_rx(
+                &format!("{}[{}]", g.reference, fc_name(&g.fc)),
+                element_count(v),
+            )
+        });
+        decode(&g.plan, v, &ctx.points, &mut state, &mut touched);
     }
     for i in touched {
         let cur = &state[i];
@@ -844,28 +872,41 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
+    fn q_with(f: impl FnOnce(&mut Quality)) -> Quality {
+        let mut q = Quality::good();
+        f(&mut q);
+        q
+    }
+
     #[test]
     fn precheck_posisi() {
-        let invalid_failure = 2 | ffi::QUALITY_DETAIL_FAILURE as u16;
+        let invalid_failure = q_with(|q| {
+            q.validity = Validity::Invalid;
+            q.failure = true;
+        });
         // temuan pcap: posisi 00 + q INVALID|FAILURE -> ditolak sebelum dikirim
         let e = check_position(Some(0), Some(invalid_failure)).unwrap_err();
-        assert!(e.contains("stVal=00 (intermediate)") && e.contains("INVALID|FAILURE"), "{e}");
-        assert!(check_position(Some(3), Some(0)).is_err());
-        assert!(check_position(Some(2), Some(2)).is_err()); // q invalid
-        assert!(check_position(Some(1), Some(0)).is_ok());
+        assert!(
+            e.contains("stVal=00 (intermediate)") && e.contains("INVALID|FAILURE"),
+            "{e}"
+        );
+        assert!(check_position(Some(3), Some(Quality::good())).is_err());
+        // q invalid walau posisinya terbaca wajar
+        assert!(check_position(Some(2), Some(q_with(|q| q.validity = Validity::Invalid))).is_err());
+        assert!(check_position(Some(1), Some(Quality::good())).is_ok());
         assert!(check_position(Some(2), None).is_ok());
         assert!(check_position(None, None).is_ok()); // tidak terbaca: tidak memblok
     }
 
     #[test]
     fn select_direct_tanpa_request() {
-        use ffi::{CONTROL_MODEL_DIRECT_ENHANCED, CONTROL_MODEL_DIRECT_NORMAL, CONTROL_MODEL_SBO_ENHANCED, CONTROL_MODEL_SBO_NORMAL};
-        assert!(!sends_request(CommandAction::Select, CONTROL_MODEL_DIRECT_NORMAL));
-        assert!(!sends_request(CommandAction::Select, CONTROL_MODEL_DIRECT_ENHANCED));
-        assert!(sends_request(CommandAction::Select, CONTROL_MODEL_SBO_NORMAL));
-        assert!(sends_request(CommandAction::Select, CONTROL_MODEL_SBO_ENHANCED));
-        assert!(sends_request(CommandAction::Operate, CONTROL_MODEL_DIRECT_NORMAL));
-        assert!(sends_request(CommandAction::Cancel, CONTROL_MODEL_DIRECT_NORMAL));
+        use ControlModel::{DirectEnhanced, DirectNormal, SboEnhanced, SboNormal};
+        assert!(!sends_request(CommandAction::Select, DirectNormal));
+        assert!(!sends_request(CommandAction::Select, DirectEnhanced));
+        assert!(sends_request(CommandAction::Select, SboNormal));
+        assert!(sends_request(CommandAction::Select, SboEnhanced));
+        assert!(sends_request(CommandAction::Operate, DirectNormal));
+        assert!(sends_request(CommandAction::Cancel, DirectNormal));
     }
 
     /// (c) HYBRID: ST lewat report (source REPORT + rcb), MX lewat polling (source POLLING, rcb null).
@@ -924,10 +965,17 @@ mod tests {
 
     #[test]
     fn perubahan_polling() {
-        let s = |v: Value, q: Option<u16>| PointState { value: v, q, t: None };
-        assert!(!state_changed(&s(json!(1.0), Some(0)), &s(json!(1.04), Some(0)), 0.05));
-        assert!(state_changed(&s(json!(1.0), Some(0)), &s(json!(1.1), Some(0)), 0.05));
-        assert!(state_changed(&s(json!(1.0), Some(0)), &s(json!(1.0), Some(2)), 0.05)); // q berubah
+        let good = Quality::good();
+        let invalid = q_with(|q| q.validity = Validity::Invalid);
+        let s = |v: Value, q: Option<Quality>| PointState {
+            value: v,
+            q,
+            t: None,
+        };
+        assert!(!state_changed(&s(json!(1.0), Some(good)), &s(json!(1.04), Some(good)), 0.05));
+        assert!(state_changed(&s(json!(1.0), Some(good)), &s(json!(1.1), Some(good)), 0.05));
+        // q berubah
+        assert!(state_changed(&s(json!(1.0), Some(good)), &s(json!(1.0), Some(invalid)), 0.05));
         assert!(state_changed(&s(json!(1), None), &s(json!(2), None), 0.0)); // DPS off->on
         assert!(!state_changed(&s(json!(2), None), &s(json!(2), None), 0.0));
         assert!(state_changed(&s(Value::Null, None), &s(json!(1), None), 0.0));
@@ -959,10 +1007,10 @@ mod tests {
         let (ok, stuck) = read_until_stuck::<()>(20, |_| {
             reads += 1;
             std::thread::sleep(request_timeout);
-            Err(ffi::IED_ERROR_TIMEOUT)
+            Err(MmsKind::Timeout)
         });
         assert!(ok.is_empty());
-        assert_eq!(stuck, Some((0, ffi::IED_ERROR_TIMEOUT)));
+        assert_eq!(stuck, Some((0, MmsKind::Timeout)));
         assert_eq!(reads, 1, "grup sisa tidak boleh dibaca");
         // session() lalu langsung probe, yang juga hang 1 x request_timeout lalu gagal -> Disconnected
         std::thread::sleep(request_timeout);
@@ -973,13 +1021,19 @@ mod tests {
     #[test]
     fn polling_error_lain_tidak_menghentikan_siklus() {
         // grup 1 tidak ada di IED (IED menjawab error) -> dilewati, grup lain tetap dibaca
-        let (ok, stuck) = read_until_stuck(5, |i| if i == 1 { Err(ffi::IED_ERROR_OBJECT_DOES_NOT_EXIST) } else { Ok(i) });
+        let (ok, stuck) = read_until_stuck(5, |i| if i == 1 {
+            Err(MmsKind::ServerResponse(
+                iec61850_mms::errors::data_access_error::OBJECT_NON_EXISTENT,
+            ))
+        } else {
+            Ok(i)
+        });
         assert_eq!(ok.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 2, 3, 4]);
         assert_eq!(stuck, None);
         // error koneksi -> berhenti juga (sesi diakhiri)
-        let (ok, stuck) = read_until_stuck(5, |i| if i == 2 { Err(ffi::IED_ERROR_CONNECTION_LOST) } else { Ok(i) });
+        let (ok, stuck) = read_until_stuck(5, |i| if i == 2 { Err(MmsKind::ConnectionLost) } else { Ok(i) });
         assert_eq!(ok.len(), 2);
-        assert_eq!(stuck, Some((2, ffi::IED_ERROR_CONNECTION_LOST)));
+        assert_eq!(stuck, Some((2, MmsKind::ConnectionLost)));
     }
 
     #[test]

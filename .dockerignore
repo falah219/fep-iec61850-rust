@@ -1,12 +1,17 @@
-target/
-logs/
-*.log
-.env
-.DS_Store
-.git/
-tools/
-docs/
-migrations/
-kubernetes/
-*.sql
-*.csv
+# Context build satu tingkat di atas folder ini (lihat Dockerfile), jadi pola di sini
+# relatif terhadap folder induk yang memuat iconics-fep-iec61850/ dan iec61850-rs/.
+**/target/
+**/logs/
+**/*.log
+**/.env
+**/.DS_Store
+**/.git/
+iconics-fep-iec61850/tools/
+iconics-fep-iec61850/docs/
+iconics-fep-iec61850/migrations/
+iconics-fep-iec61850/kubernetes/
+iconics-fep-iec61850/test-env/
+iec61850-rs/studio/
+iec61850-rs/examples/
+**/*.sql
+**/*.csv

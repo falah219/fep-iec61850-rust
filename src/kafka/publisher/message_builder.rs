@@ -44,8 +44,8 @@ pub struct Publisher {
 impl Publisher {
     /// `entry_time` = waktu entri report (ms UTC), dipakai kalau titik tidak punya atribut `t`.
     pub fn publish(&self, ip: &str, p: &Point, s: &PointState, action: &str, entry_time: Option<i64>, origin: Origin) {
-        let flag = quality_flag(s.q, s.t.map(|(_, tq)| tq));
-        let (time, time_desc) = message_time(s.t, entry_time, now_ms);
+        let flag = quality_flag(s.q.as_ref(), s.t.as_ref());
+        let (time, time_desc) = message_time(s.t.as_ref(), entry_time, now_ms);
         // group: master_data_objects.initial = CDC
         let group = self.groups.get_group(&p.cdc).map(sanitize).unwrap_or_default();
         // general_action: master_general_actions (protocol IEC61850), kunci = action
@@ -63,7 +63,7 @@ impl Publisher {
             ca: 0,
             asdu: 0,
             typ: &p.cdc,
-            quality: quality_group(s.q),
+            quality: quality_group(s.q.as_ref()),
             flag: &flag,
             group: &group,
             general_action,

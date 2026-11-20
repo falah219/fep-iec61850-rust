@@ -7,7 +7,10 @@
 # Untuk development (cargo run/test) pakai docker-compose.dev.yml.
 services:
   fep-iec61850:
-    build: .
+    # Context satu tingkat di atas: FEP memakai crate ../iec61850-rs lewat path dependency.
+    build:
+      context: ..
+      dockerfile: iconics-fep-iec61850/Dockerfile
     container_name: iec61850-rust-client
     restart: unless-stopped
     env_file:

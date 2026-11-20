@@ -1,28 +1,35 @@
 # syntax=docker/dockerfile:1
 # Image produksi FEP IEC 61850 (pola sama dengan Dockerfile FEP IEC 104).
+#
+# PENTING: build context satu tingkat DI ATAS folder ini, karena FEP memakai crate
+# `iec61850-rs` lewat path dependency:
+#
+#   docker build -f iconics-fep-iec61850/Dockerfile -t fep-iec61850 .
+#
+# dijalankan dari folder yang memuat `iconics-fep-iec61850/` dan `iec61850-rs/`.
+#
+# Tidak ada lagi libIEC61850: seluruh stack IEC 61850 adalah crate Rust di repo sebelah,
+# jadi tidak ada cmake/clang untuk library C, tidak ada bindgen, dan tidak ada `unsafe`
+# di FEP ini. cmake tetap dipasang karena rdkafka membangun librdkafka dari source.
 
 FROM rust:slim-bookworm AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates build-essential cmake clang libclang-dev pkg-config libssl-dev libsasl2-dev \
+        ca-certificates build-essential cmake pkg-config libssl-dev libsasl2-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# libIEC61850 v1.6.2.1 dari source di repo (native/libiec61850, lihat THIRD_PARTY_NOTICES.md),
-# tanpa unduh dari internet. Link statis; build.rs memakai hasil install di /usr/local.
-COPY native/libiec61850 /tmp/libiec61850
-RUN cmake -S /tmp/libiec61850 -B /tmp/libiec61850/build -DCMAKE_BUILD_TYPE=Release \
-        -DBUILD_EXAMPLES=OFF -DBUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX=/usr/local \
-    && cmake --build /tmp/libiec61850/build -j"$(nproc)" \
-    && cmake --install /tmp/libiec61850/build \
-    && rm -rf /tmp/libiec61850
+WORKDIR /srv
+# Library IEC 61850 (path dependency) dan FEP-nya.
+COPY iec61850-rs/Cargo.toml iec61850-rs/Cargo.lock ./iec61850-rs/
+COPY iec61850-rs/crates ./iec61850-rs/crates
+COPY iconics-fep-iec61850/Cargo.toml iconics-fep-iec61850/Cargo.lock ./iconics-fep-iec61850/
+COPY iconics-fep-iec61850/src ./iconics-fep-iec61850/src
 
-WORKDIR /srv/fep-iec61850
-COPY Cargo.toml Cargo.lock build.rs wrapper.h ./
-COPY src ./src
+WORKDIR /srv/iconics-fep-iec61850
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/srv/fep-iec61850/target \
+    --mount=type=cache,target=/srv/iconics-fep-iec61850/target \
     cargo build --release --bin fep-iec61850 \
     && cp target/release/fep-iec61850 /usr/local/bin/fep-iec61850 \
     && strip /usr/local/bin/fep-iec61850

@@ -1,48 +1,47 @@
 //! Mapper IEC 61850 -> field Kafka: nilai (per CDC), quality, flag, reason code.
+//!
+//! Quality dan waktu dipakai dalam bentuk terstruktur (`Quality`, `Timestamp`) dan bukan bitmask
+//! mentah. Itu penting: urutan bit quality di kabel (IEC 61850-7-3) terbalik dibanding nomor bit
+//! yang dipakai libIEC61850, jadi angka seperti "INVALID = 2" hanya benar dalam satu penomoran.
+//! Dengan field bernama, pertanyaannya tidak muncul lagi.
 
+use iec61850_model::{Quality, Source, Timestamp, Validity};
+use iec61850_mms::report::reason;
+use iec61850_mms::typed::TypedData;
 use serde_json::Value;
 
-use crate::ffi;
+/// Satu bit detail quality: cara membacanya dari `Quality` dan namanya di kolom.
+type DetailFlag = (fn(&Quality) -> bool, &'static str);
 
-// Bit quality IEC 61850-7-3 (sama dengan QUALITY_* di libIEC61850)
-const VALIDITY_MASK: u16 = 0b11;
-const VALIDITY_INVALID: u16 = ffi::QUALITY_VALIDITY_INVALID as u16;
-const VALIDITY_QUESTIONABLE: u16 = ffi::QUALITY_VALIDITY_QUESTIONABLE as u16;
-const VALIDITY_RESERVED: u16 = ffi::QUALITY_VALIDITY_RESERVED as u16;
-
-const DETAIL_FLAGS: [(u32, &str); 11] = [
-    (ffi::QUALITY_DETAIL_OVERFLOW, "OVERFLOW"),
-    (ffi::QUALITY_DETAIL_OUT_OF_RANGE, "OUT_OF_RANGE"),
-    (ffi::QUALITY_DETAIL_BAD_REFERENCE, "BAD_REFERENCE"),
-    (ffi::QUALITY_DETAIL_OSCILLATORY, "OSCILLATORY"),
-    (ffi::QUALITY_DETAIL_FAILURE, "FAILURE"),
-    (ffi::QUALITY_DETAIL_OLD_DATA, "OLD_DATA"),
-    (ffi::QUALITY_DETAIL_INCONSISTENT, "INCONSISTENT"),
-    (ffi::QUALITY_DETAIL_INACCURATE, "INACCURATE"),
-    (ffi::QUALITY_SOURCE_SUBSTITUTED, "SUBSTITUTED"),
-    (ffi::QUALITY_TEST, "TEST"),
-    (ffi::QUALITY_OPERATOR_BLOCKED, "OPERATOR_BLOCKED"),
+/// Flag detail quality, urutan tetap karena masuk ke kolom `quality_flag`.
+const DETAIL_FLAGS: [DetailFlag; 11] = [
+    (|q| q.overflow, "OVERFLOW"),
+    (|q| q.out_of_range, "OUT_OF_RANGE"),
+    (|q| q.bad_reference, "BAD_REFERENCE"),
+    (|q| q.oscillatory, "OSCILLATORY"),
+    (|q| q.failure, "FAILURE"),
+    (|q| q.old_data, "OLD_DATA"),
+    (|q| q.inconsistent, "INCONSISTENT"),
+    (|q| q.inaccurate, "INACCURATE"),
+    (|q| q.source == Source::Substituted, "SUBSTITUTED"),
+    (|q| q.test, "TEST"),
+    (|q| q.operator_blk, "OPERATOR_BLOCKED"),
 ];
-
-// Bit time quality (byte terakhir UtcTime)
-const TQ_CLOCK_FAILURE: u8 = 0x40;
-const TQ_CLOCK_NOT_SYNC: u8 = 0x20;
 
 /// Grup quality, urutan disamakan dengan FEP IEC 104:
 /// INVALID > SUBSTITUTED > QUESTIONABLE > GOOD.
 /// Detail yang setara NON_TOPICAL/BLOCKED/OVERFLOW di IEC 104 (OLD_DATA, OPERATOR_BLOCKED,
 /// OVERFLOW) juga dihitung QUESTIONABLE.
-pub fn quality_group(q: Option<u16>) -> &'static str {
+pub fn quality_group(q: Option<&Quality>) -> &'static str {
     let Some(q) = q else { return "GOOD" };
-    let has = |bit: u32| u32::from(q) & bit != 0;
-    let validity = q & VALIDITY_MASK;
-    if validity == VALIDITY_INVALID {
+    if q.validity == Validity::Invalid {
         "INVALID"
-    } else if has(ffi::QUALITY_SOURCE_SUBSTITUTED) {
+    } else if q.source == Source::Substituted {
         "SUBSTITUTED"
-    } else if validity == VALIDITY_QUESTIONABLE
-        || validity == VALIDITY_RESERVED
-        || has(ffi::QUALITY_DETAIL_OLD_DATA | ffi::QUALITY_OPERATOR_BLOCKED | ffi::QUALITY_DETAIL_OVERFLOW)
+    } else if matches!(q.validity, Validity::Questionable | Validity::Reserved)
+        || q.old_data
+        || q.operator_blk
+        || q.overflow
     {
         "QUESTIONABLE"
     } else {
@@ -51,18 +50,17 @@ pub fn quality_group(q: Option<u16>) -> &'static str {
 }
 
 /// Flag detail dipisah `|` (format sama dengan IEC 104). Kosong = "GOOD".
-pub fn quality_flag(q: Option<u16>, time_quality: Option<u8>) -> String {
+pub fn quality_flag(q: Option<&Quality>, t: Option<&Timestamp>) -> String {
     let mut flags: Vec<&str> = Vec::new();
     if let Some(q) = q {
-        let validity = q & VALIDITY_MASK;
-        if validity == VALIDITY_INVALID {
-            flags.push("INVALID");
-        } else if validity == VALIDITY_QUESTIONABLE {
-            flags.push("QUESTIONABLE");
+        match q.validity {
+            Validity::Invalid => flags.push("INVALID"),
+            Validity::Questionable => flags.push("QUESTIONABLE"),
+            Validity::Good | Validity::Reserved => {}
         }
-        flags.extend(DETAIL_FLAGS.iter().filter(|(bit, _)| u32::from(q) & bit != 0).map(|(_, n)| *n));
+        flags.extend(DETAIL_FLAGS.iter().filter(|(get, _)| get(q)).map(|(_, n)| *n));
     }
-    if time_quality.is_some_and(|tq| tq & (TQ_CLOCK_FAILURE | TQ_CLOCK_NOT_SYNC) != 0) {
+    if t.is_some_and(|t| t.clock_failure || t.clock_not_sync) {
         flags.push("CLOCK_NOT_SYNC");
     }
     if flags.is_empty() {
@@ -74,16 +72,16 @@ pub fn quality_flag(q: Option<u16>, time_quality: Option<u8>) -> String {
 
 /// Reason-for-inclusion (bitmask) -> `action`. Prioritas:
 /// GI > INTEGRITY > DATA_CHANGE > QUALITY_CHANGE > DATA_UPDATE.
-pub fn reason_action(reason: u32) -> Option<&'static str> {
+pub fn reason_action(r: u8) -> Option<&'static str> {
     [
-        (ffi::IEC61850_REASON_GI, "GENERAL_INTERROGATION"),
-        (ffi::IEC61850_REASON_INTEGRITY, "INTEGRITY"),
-        (ffi::IEC61850_REASON_DATA_CHANGE, "DATA_CHANGE"),
-        (ffi::IEC61850_REASON_QUALITY_CHANGE, "QUALITY_CHANGE"),
-        (ffi::IEC61850_REASON_DATA_UPDATE, "DATA_UPDATE"),
+        (reason::GI, "GENERAL_INTERROGATION"),
+        (reason::INTEGRITY, "INTEGRITY"),
+        (reason::DATA_CHANGE, "DATA_CHANGE"),
+        (reason::QUALITY_CHANGE, "QUALITY_CHANGE"),
+        (reason::DATA_UPDATE, "DATA_UPDATE"),
     ]
     .into_iter()
-    .find(|(bit, _)| reason & bit != 0)
+    .find(|(bit, _)| r & bit != 0)
     .map(|(_, a)| a)
 }
 
@@ -101,32 +99,35 @@ pub fn action_rank(action: &str) -> u8 {
 }
 
 /// Teks TrgOps (`dchg,qchg,dupd,integrity,gi`) -> bitmask. Kosong = None (tidak ditulis ke IED).
-pub fn parse_trg_ops(s: &str) -> Result<Option<i32>, String> {
-    let mut bits = 0;
+///
+/// Bitmask di sini memakai penomoran `reason::` library, bukan nilai kolom DB: kolom `trg_ops`
+/// berisi teks, jadi angkanya tidak pernah keluar dari proses ini.
+pub fn parse_trg_ops(s: &str) -> Result<Option<u8>, String> {
+    let mut bits = 0u8;
     for p in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         bits |= match p {
-            "dchg" => ffi::TRG_OPT_DATA_CHANGED,
-            "qchg" => ffi::TRG_OPT_QUALITY_CHANGED,
-            "dupd" => ffi::TRG_OPT_DATA_UPDATE,
-            "integrity" | "period" => ffi::TRG_OPT_INTEGRITY,
-            "gi" => ffi::TRG_OPT_GI,
+            "dchg" => reason::DATA_CHANGE,
+            "qchg" => reason::QUALITY_CHANGE,
+            "dupd" => reason::DATA_UPDATE,
+            "integrity" | "period" => reason::INTEGRITY,
+            "gi" => reason::GI,
             _ => return Err(format!("trg_ops tidak dikenal: {p}")),
         };
     }
-    Ok((bits != 0).then_some(bits as i32))
+    Ok((bits != 0).then_some(bits))
 }
 
 /// Bitmask TrgOps -> teks format kolom `trg_ops` (`dchg,qchg,dupd,integrity,gi`). Kebalikan `parse_trg_ops`.
-pub fn trg_ops_text(bits: i32) -> String {
+pub fn trg_ops_text(bits: u8) -> String {
     [
-        (ffi::TRG_OPT_DATA_CHANGED, "dchg"),
-        (ffi::TRG_OPT_QUALITY_CHANGED, "qchg"),
-        (ffi::TRG_OPT_DATA_UPDATE, "dupd"),
-        (ffi::TRG_OPT_INTEGRITY, "integrity"),
-        (ffi::TRG_OPT_GI, "gi"),
+        (reason::DATA_CHANGE, "dchg"),
+        (reason::QUALITY_CHANGE, "qchg"),
+        (reason::DATA_UPDATE, "dupd"),
+        (reason::INTEGRITY, "integrity"),
+        (reason::GI, "gi"),
     ]
     .into_iter()
-    .filter(|(b, _)| bits as u32 & b != 0)
+    .filter(|(b, _)| bits & b != 0)
     .map(|(_, n)| n)
     .collect::<Vec<_>>()
     .join(",")
@@ -136,102 +137,282 @@ pub fn float_value(v: f64) -> Value {
     serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number)
 }
 
-/// MmsValue -> JSON, mengikuti tipe di IEC 104: boolean jadi angka 0/1, DPS jadi 0..3.
-///
-/// # Safety
-/// `v` harus null atau MmsValue valid selama pemanggilan.
-pub unsafe fn mms_to_json(v: *const ffi::MmsValue, cdc: &str) -> Value {
-    if v.is_null() {
-        return Value::Null;
-    }
-    // SAFETY: v valid (syarat pemanggil); semua fungsi di bawah hanya membaca
-    unsafe {
-        match ffi::MmsValue_getType(v) {
-            ffi::MMS_BOOLEAN => Value::from(i32::from(ffi::MmsValue_getBoolean(v))),
-            ffi::MMS_INTEGER => Value::from(ffi::MmsValue_toInt64(v)),
-            ffi::MMS_UNSIGNED => Value::from(ffi::MmsValue_toUint32(v)),
-            ffi::MMS_FLOAT => float_value(ffi::MmsValue_toDouble(v)),
-            // Dbpos: intermediate=0, off=1, on=2, bad=3 (angka sama dengan DPI IEC 104)
-            ffi::MMS_BIT_STRING if matches!(cdc, "DPS" | "DPC") => Value::from(ffi::Dbpos_fromMmsValue(v) as i32),
-            ffi::MMS_BIT_STRING => Value::from(ffi::MmsValue_getBitStringAsInteger(v)),
-            _ => Value::Null,
+/// Dbpos dari bit-string 2 bit: intermediate=0, off=1, on=2, bad=3
+/// (angka sama dengan DPI IEC 104).
+fn dbpos(bits: &[bool]) -> i64 {
+    let bit = |i: usize| i64::from(bits.get(i).copied().unwrap_or(false));
+    (bit(0) << 1) | bit(1)
+}
+
+/// Nilai dari IED -> JSON, mengikuti tipe di IEC 104: boolean jadi angka 0/1, DPS jadi 0..3.
+pub fn value_to_json(v: &TypedData, cdc: &str) -> Value {
+    match v {
+        TypedData::Boolean(b) => Value::from(i32::from(*b)),
+        TypedData::Integer(i) => Value::from(*i),
+        TypedData::Unsigned(u) => Value::from(*u),
+        TypedData::Float32(f) => float_value(f64::from(*f)),
+        TypedData::Float64(f) => float_value(*f),
+        TypedData::BitString { bits, .. } if matches!(cdc, "DPS" | "DPC") => {
+            Value::from(dbpos(bits))
         }
+        // Bit-string lain (mis. Tcmd, stVal ENS berbasis bit) jadi angka.
+        TypedData::BitString { bits, .. } => Value::from(bits_as_integer(bits)),
+        TypedData::Bcd(i) => Value::from(*i),
+        _ => Value::Null,
     }
+}
+
+/// Bit-string sebagai bilangan, bit pertama di kabel adalah bit paling berarti
+/// (sama dengan `MmsValue_getBitStringAsInteger`).
+fn bits_as_integer(bits: &[bool]) -> i64 {
+    bits.iter().fold(0i64, |acc, b| (acc << 1) | i64::from(*b))
 }
 
 /// Quality dari atribut `q`.
-///
-/// # Safety
-/// `v` harus null atau MmsValue valid.
-pub unsafe fn mms_quality(v: *const ffi::MmsValue) -> Option<u16> {
-    // SAFETY: syarat pemanggil
-    (!v.is_null() && unsafe { ffi::MmsValue_getType(v) } == ffi::MMS_BIT_STRING)
-        .then(|| unsafe { ffi::Quality_fromMmsValue(v) })
+pub fn value_quality(v: &TypedData) -> Option<Quality> {
+    match v {
+        TypedData::BitString { bits, .. } => Some(Quality::from_bits(pack_bits(bits))),
+        _ => None,
+    }
 }
 
-/// Waktu (ms epoch, UTC) + time quality dari atribut `t`. Waktu 0 (1970) dianggap tidak ada.
-///
-/// # Safety
-/// `v` harus null atau MmsValue valid.
-pub unsafe fn mms_time(v: *const ffi::MmsValue) -> Option<(i64, u8)> {
-    // SAFETY: syarat pemanggil
-    unsafe {
-        if v.is_null() || ffi::MmsValue_getType(v) != ffi::MMS_UTC_TIME {
-            return None;
-        }
-        let ms = ffi::MmsValue_getUtcTimeInMs(v);
-        (ms > 0).then(|| (ms as i64, ffi::MmsValue_getUtcTimeQuality(v)))
-    }
+/// Bit quality dari kabel -> u16 dengan bit pertama di posisi 15, bentuk yang
+/// dipakai `Quality::from_bits`.
+fn pack_bits(bits: &[bool]) -> u16 {
+    bits.iter()
+        .take(16)
+        .enumerate()
+        .fold(0u16, |acc, (i, b)| {
+            if *b {
+                acc | 1 << (15 - i)
+            } else {
+                acc
+            }
+        })
+}
+
+/// Waktu dari atribut `t`. Waktu 0 (1970) dianggap tidak ada, sama seperti
+/// sebelumnya: IED yang belum punya jam mengirim epoch.
+pub fn value_time(v: &TypedData) -> Option<Timestamp> {
+    let t = match v {
+        TypedData::UtcTime(t) | TypedData::BinaryTime(t) => *t,
+        _ => return None,
+    };
+    (t.time.timestamp_millis() > 0).then_some(t)
+}
+
+/// Waktu dalam ms epoch UTC.
+pub fn time_ms(t: &Timestamp) -> i64 {
+    t.unix_ms()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn q(f: impl FnOnce(&mut Quality)) -> Quality {
+        let mut q = Quality::good();
+        f(&mut q);
+        q
+    }
+
     #[test]
     fn grup_quality() {
         assert_eq!(quality_group(None), "GOOD");
-        assert_eq!(quality_group(Some(0)), "GOOD");
-        assert_eq!(quality_group(Some(2)), "INVALID");
-        assert_eq!(quality_group(Some(3)), "QUESTIONABLE");
-        assert_eq!(quality_group(Some(1024)), "SUBSTITUTED");
-        assert_eq!(quality_group(Some(2 | 1024)), "INVALID"); // INVALID menang
-        assert_eq!(quality_group(Some(3 | 1024)), "SUBSTITUTED"); // urutan IEC 104
-        assert_eq!(quality_group(Some(128)), "QUESTIONABLE"); // OLD_DATA
-        assert_eq!(quality_group(Some(4096)), "QUESTIONABLE"); // OPERATOR_BLOCKED
-        assert_eq!(quality_group(Some(2048)), "GOOD"); // TEST saja
+        assert_eq!(quality_group(Some(&Quality::good())), "GOOD");
+        assert_eq!(
+            quality_group(Some(&q(|q| q.validity = Validity::Invalid))),
+            "INVALID"
+        );
+        assert_eq!(
+            quality_group(Some(&q(|q| q.validity = Validity::Questionable))),
+            "QUESTIONABLE"
+        );
+        assert_eq!(
+            quality_group(Some(&q(|q| q.source = Source::Substituted))),
+            "SUBSTITUTED"
+        );
+        // INVALID menang atas SUBSTITUTED.
+        assert_eq!(
+            quality_group(Some(&q(|q| {
+                q.validity = Validity::Invalid;
+                q.source = Source::Substituted;
+            }))),
+            "INVALID"
+        );
+        // Urutan IEC 104: SUBSTITUTED di atas QUESTIONABLE.
+        assert_eq!(
+            quality_group(Some(&q(|q| {
+                q.validity = Validity::Questionable;
+                q.source = Source::Substituted;
+            }))),
+            "SUBSTITUTED"
+        );
+        assert_eq!(
+            quality_group(Some(&q(|q| q.old_data = true))),
+            "QUESTIONABLE"
+        );
+        assert_eq!(
+            quality_group(Some(&q(|q| q.operator_blk = true))),
+            "QUESTIONABLE"
+        );
+        assert_eq!(quality_group(Some(&q(|q| q.test = true))), "GOOD");
     }
 
     #[test]
     fn flag_quality() {
+        let good_time = Timestamp::now();
         assert_eq!(quality_flag(None, None), "GOOD");
-        assert_eq!(quality_flag(Some(0), Some(0x80)), "GOOD");
-        assert_eq!(quality_flag(Some(2 | 64), None), "INVALID|FAILURE");
-        assert_eq!(quality_flag(Some(1024 | 2048), None), "SUBSTITUTED|TEST");
-        assert_eq!(quality_flag(Some(0), Some(0x20)), "CLOCK_NOT_SYNC");
-        assert_eq!(quality_flag(Some(3 | 128), Some(0x40)), "QUESTIONABLE|OLD_DATA|CLOCK_NOT_SYNC");
+        assert_eq!(quality_flag(Some(&Quality::good()), Some(&good_time)), "GOOD");
+        assert_eq!(
+            quality_flag(
+                Some(&q(|q| {
+                    q.validity = Validity::Invalid;
+                    q.failure = true;
+                })),
+                None
+            ),
+            "INVALID|FAILURE"
+        );
+        assert_eq!(
+            quality_flag(
+                Some(&q(|q| {
+                    q.source = Source::Substituted;
+                    q.test = true;
+                })),
+                None
+            ),
+            "SUBSTITUTED|TEST"
+        );
+        let unsynced = Timestamp {
+            clock_not_sync: true,
+            ..Timestamp::now()
+        };
+        assert_eq!(
+            quality_flag(Some(&Quality::good()), Some(&unsynced)),
+            "CLOCK_NOT_SYNC"
+        );
+        let failed_clock = Timestamp {
+            clock_failure: true,
+            ..Timestamp::now()
+        };
+        assert_eq!(
+            quality_flag(
+                Some(&q(|q| {
+                    q.validity = Validity::Questionable;
+                    q.old_data = true;
+                })),
+                Some(&failed_clock)
+            ),
+            "QUESTIONABLE|OLD_DATA|CLOCK_NOT_SYNC"
+        );
+    }
+
+    #[test]
+    fn quality_dari_bit_kabel() {
+        // Bit kabel: dua bit pertama validity. "01" = invalid.
+        let invalid = value_quality(&TypedData::BitString {
+            raw: vec![],
+            bits: vec![false, true],
+        })
+        .expect("bit-string adalah quality");
+        assert_eq!(invalid.validity, Validity::Invalid);
+        // "11" = questionable.
+        let questionable = value_quality(&TypedData::BitString {
+            raw: vec![],
+            bits: vec![true, true],
+        })
+        .unwrap();
+        assert_eq!(questionable.validity, Validity::Questionable);
+        // Bit 10 = source substituted.
+        let mut bits = vec![false; 13];
+        bits[10] = true;
+        let subst = value_quality(&TypedData::BitString {
+            raw: vec![],
+            bits,
+        })
+        .unwrap();
+        assert_eq!(subst.source, Source::Substituted);
+        assert_eq!(quality_group(Some(&subst)), "SUBSTITUTED");
+        // Yang bukan bit-string bukan quality.
+        assert!(value_quality(&TypedData::Boolean(true)).is_none());
+    }
+
+    #[test]
+    fn nilai_ke_json() {
+        assert_eq!(value_to_json(&TypedData::Boolean(true), "SPS"), Value::from(1));
+        assert_eq!(value_to_json(&TypedData::Boolean(false), "SPS"), Value::from(0));
+        assert_eq!(value_to_json(&TypedData::Integer(-7), "INS"), Value::from(-7));
+        assert_eq!(value_to_json(&TypedData::Unsigned(9), "INS"), Value::from(9u64));
+        assert_eq!(
+            value_to_json(&TypedData::Float32(12.5), "MV"),
+            Value::from(12.5)
+        );
+        // Dbpos: off = "01" = 1, on = "10" = 2.
+        let dbpos_off = TypedData::BitString {
+            raw: vec![],
+            bits: vec![false, true],
+        };
+        let dbpos_on = TypedData::BitString {
+            raw: vec![],
+            bits: vec![true, false],
+        };
+        assert_eq!(value_to_json(&dbpos_off, "DPS"), Value::from(1));
+        assert_eq!(value_to_json(&dbpos_on, "DPC"), Value::from(2));
+        // CDC lain: bit-string jadi angka, bit pertama paling berarti.
+        assert_eq!(value_to_json(&dbpos_on, "ENS"), Value::from(2));
+        // Float NaN tidak bisa jadi JSON.
+        assert_eq!(value_to_json(&TypedData::Float32(f32::NAN), "MV"), Value::Null);
+        assert_eq!(
+            value_to_json(&TypedData::VisibleString("x".into()), "SPS"),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn waktu_dari_atribut() {
+        let now = Timestamp::now();
+        assert_eq!(
+            value_time(&TypedData::UtcTime(now)).map(|t| time_ms(&t)),
+            Some(time_ms(&now))
+        );
+        // Epoch = IED belum punya jam.
+        assert!(value_time(&TypedData::UtcTime(Timestamp::default())).is_none());
+        assert!(value_time(&TypedData::Boolean(true)).is_none());
     }
 
     #[test]
     fn reason_ke_action() {
         assert_eq!(reason_action(0), None);
-        assert_eq!(reason_action(1), Some("DATA_CHANGE"));
-        assert_eq!(reason_action(2), Some("QUALITY_CHANGE"));
-        assert_eq!(reason_action(4), Some("DATA_UPDATE"));
-        assert_eq!(reason_action(8), Some("INTEGRITY"));
-        assert_eq!(reason_action(16 | 1), Some("GENERAL_INTERROGATION"));
-        assert_eq!(reason_action(32), None);
+        assert_eq!(reason_action(reason::DATA_CHANGE), Some("DATA_CHANGE"));
+        assert_eq!(reason_action(reason::QUALITY_CHANGE), Some("QUALITY_CHANGE"));
+        assert_eq!(reason_action(reason::DATA_UPDATE), Some("DATA_UPDATE"));
+        assert_eq!(reason_action(reason::INTEGRITY), Some("INTEGRITY"));
+        // GI menang atas yang lain.
+        assert_eq!(
+            reason_action(reason::GI | reason::DATA_CHANGE),
+            Some("GENERAL_INTERROGATION")
+        );
+        assert_eq!(reason_action(reason::APPLICATION), None);
         assert!(action_rank("GENERAL_INTERROGATION") > action_rank("DATA_CHANGE"));
         assert!(action_rank("DATA_CHANGE") > action_rank("QUALITY_CHANGE"));
     }
 
     #[test]
     fn trg_ops() {
-        assert_eq!(parse_trg_ops("dchg,qchg,integrity,gi"), Ok(Some(1 | 2 | 8 | 16)));
+        let want = reason::DATA_CHANGE | reason::QUALITY_CHANGE | reason::INTEGRITY | reason::GI;
+        assert_eq!(parse_trg_ops("dchg,qchg,integrity,gi"), Ok(Some(want)));
         assert_eq!(parse_trg_ops(""), Ok(None));
+        assert_eq!(parse_trg_ops("  dchg , gi "), Ok(Some(reason::DATA_CHANGE | reason::GI)));
         assert!(parse_trg_ops("xyz").is_err());
-        assert_eq!(trg_ops_text(1 | 2 | 8 | 16), "dchg,qchg,integrity,gi");
+        // "period" adalah nama lain integrity.
+        assert_eq!(parse_trg_ops("period"), Ok(Some(reason::INTEGRITY)));
+        assert_eq!(trg_ops_text(want), "dchg,qchg,integrity,gi");
         assert_eq!(trg_ops_text(0), "");
-        assert_eq!(parse_trg_ops(&trg_ops_text(1 | 4 | 16)), Ok(Some(1 | 4 | 16)));
+        // Teks DB bertahan lewat dua arah.
+        for s in ["dchg", "dchg,qchg,dupd,integrity,gi", "qchg,gi", ""] {
+            let bits = parse_trg_ops(s).unwrap().unwrap_or(0);
+            assert_eq!(trg_ops_text(bits), s, "bolak-balik {s:?}");
+        }
     }
 }

@@ -1,4 +1,4 @@
-# Simulator IED OPSIONAL (server_example_basic_io libIEC61850) untuk dev & uji lokal.
+# Simulator IED OPSIONAL (ied_simulator dari iec61850-rs) untuk dev & uji lokal.
 # Tidak perlu kalau sudah memakai service simulator sendiri.
 #
 #   docker compose -f docker-compose.sim.yml up -d --build
@@ -6,16 +6,21 @@
 # Satu folder = satu project compose, jadi container `dev` (docker-compose.dev.yml) bisa
 # menjangkau simulator lewat nama host ied-sim-1 / ied-sim-2 port 102.
 x-ied-sim: &ied-sim
-  build: { context: ., dockerfile: docker/Dockerfile.dev, target: ied-sim }
+  build:
+    context: ..
+    dockerfile: iconics-fep-iec61850/docker/Dockerfile.dev
+    target: ied-sim
   image: fep61850-ied-sim
   restart: unless-stopped
-  stop_signal: SIGINT   # simulator hanya menangani SIGINT
+  stop_signal: SIGINT
 
 services:
   ied-sim-1:
     <<: *ied-sim
+    command: ["--name", "SIMIED1", "--mms", "0.0.0.0:102", "--appid", "0x1001"]
     ports: ["10102:102"]
 
   ied-sim-2:
     <<: *ied-sim
+    command: ["--name", "SIMIED2", "--mms", "0.0.0.0:102", "--appid", "0x1002"]
     ports: ["10103:102"]

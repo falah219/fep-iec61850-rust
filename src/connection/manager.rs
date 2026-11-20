@@ -312,8 +312,9 @@ impl Manager {
         ctx.traffic = TrafficLog::new(self.runtime.log_data_traffic, self.runtime.log_data_max_per_sec);
         let ctx = Arc::new(ctx);
         let thread_ctx = Arc::clone(&ctx);
-        // Satu thread OS per IED: API libIEC61850 blocking, tidak boleh jalan di task async.
-        self.start_thread(ctx, move |rx| run_ied(thread_ctx, rx))?;
+        // Satu thread OS per IED: API `iec61850::client` blocking, tidak boleh jalan di task async.
+        let runtime = tokio::runtime::Handle::current();
+        self.start_thread(ctx, move |rx| run_ied(thread_ctx, rx, runtime))?;
         info!(id_rtu = id, "thread IED dijalankan");
         Ok(())
     }

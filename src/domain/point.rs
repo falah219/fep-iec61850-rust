@@ -1,5 +1,6 @@
 //! Titik IEC 61850 yang dimapping ke IOA virtual + nilai terakhirnya.
 
+use iec61850_model::{Quality, Timestamp};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,11 +24,21 @@ pub struct Point {
 }
 
 /// Nilai terakhir satu titik (gabungan value + q + t dari anggota-anggota dataset).
+///
+/// `q` dan `t` disimpan dalam bentuk terstruktur, bukan bitmask: urutan bit quality di kabel
+/// terbalik dibanding penomoran libIEC61850, jadi menyimpannya sebagai angka berarti nomor bitnya
+/// hanya benar untuk satu library. Lihat `iec61850::mapper`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PointState {
     pub value: Value,
-    pub q: Option<u16>,
-    /// (ms epoch UTC, time quality)
-    pub t: Option<(i64, u8)>,
+    pub q: Option<Quality>,
+    pub t: Option<Timestamp>,
+}
+
+impl PointState {
+    /// Waktu titik ini dalam ms epoch UTC, kalau IED mengirimkannya.
+    pub fn time_ms(&self) -> Option<i64> {
+        self.t.map(|t| t.unix_ms())
+    }
 }
 

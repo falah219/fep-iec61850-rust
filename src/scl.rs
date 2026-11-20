@@ -1,16 +1,24 @@
-//! Parser SCL (ICD/CID/SCD), murni di memori (roxmltree: tanpa DTD / external entity).
+//! Pembacaan SCL (ICD/CID/SCD) di atas crate `iec61850-scl`.
 //!
 //! - `parse`: usulan mapping titik + IOA virtual (fase 10, bin `scl-import`), untuk DI-REVIEW manusia (SQL/CSV).
 //! - `catalog`: katalog model IED untuk event SCL_IMPORT, format SAMA dengan hasil BROWSE
 //!   (`BrowseObject` / `RcbInfo` / `DatasetMember`: `LD/LN.DO`, `LD/LLN0.BR.<rcb>`, `LD/LLN0.<dataset>`).
+//!
+//! Penguraian XML-nya milik library (quick-xml, tanpa ekspansi entity: referensi entity gagal parse
+//! dan DOCTYPE ditolak). Yang tinggal di sini adalah keputusan khas FEP: titik mana yang dimapping,
+//! IOA berapa, dan bentuk katalog yang dikirim ke GRITA.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use roxmltree::{Document, Node};
+use iec61850_scl::template::{DataTypeTemplates, DoType};
+use iec61850_scl::{Ied, LDevice, Ln, ReportControl, Scl};
 use serde::{Deserialize, Serialize};
 
-use crate::iec61850::browse::{ctl_model_name, BrowseError, BrowseObject, BrowseResult, ControlInfo, DatasetMember, RcbInfo, FCS, MAX_DEPTH};
+use crate::iec61850::browse::{
+    ctl_model_name, BrowseError, BrowseObject, BrowseResult, ControlInfo, DatasetMember, RcbInfo,
+    FCS, MAX_DEPTH,
+};
 
 /// Basis IOA per jenis titik (sama dengan seed simulator).
 pub const IOA_STATUS: i32 = 1001;
@@ -44,35 +52,6 @@ pub struct SclIed {
     pub rcbs: Vec<String>,
 }
 
-struct DoType<'a> {
-    cdc: &'a str,
-    has_oper: bool,
-    default_ctl_model: Option<&'a str>,
-    sdos: Vec<(&'a str, &'a str)>,
-}
-
-fn children<'a, 'i>(n: Node<'a, 'i>, tag: &'static str) -> impl Iterator<Item = Node<'a, 'i>> {
-    n.children().filter(move |c| c.is_element() && c.tag_name().name() == tag)
-}
-
-fn val_text<'a>(n: Node<'a, '_>) -> Option<&'a str> {
-    children(n, "Val").next().and_then(|v| v.text()).map(str::trim)
-}
-
-fn is(n: Node, tag: &str) -> bool {
-    n.is_element() && n.tag_name().name() == tag
-}
-
-/// Anak `tag` dengan atribut `name` = `name`.
-fn named<'a, 'i>(n: Node<'a, 'i>, tag: &'static str, name: &str) -> Option<Node<'a, 'i>> {
-    children(n, tag).find(|c| c.attribute("name") == Some(name))
-}
-
-/// Nilai `DOI/DAI[name]/Val`.
-fn dai<'a>(doi: Node<'a, '_>, name: &str) -> Option<&'a str> {
-    named(doi, "DAI", name).and_then(val_text)
-}
-
 /// File rusak, IED tidak ada / harus dipilih.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SclError {
@@ -83,7 +62,10 @@ pub struct SclError {
 
 impl SclError {
     fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), ied_names: None }
+        Self {
+            message: message.into(),
+            ied_names: None,
+        }
     }
 }
 
@@ -104,81 +86,73 @@ pub struct IedRef {
     pub ip: Option<String>,
 }
 
-/// XML valid dengan root `<SCL>`. roxmltree menolak DTD (tidak ada entity eksternal).
-fn open(xml: &str) -> Result<Document<'_>, SclError> {
-    let invalid = |d: String| SclError::new(format!("File bukan SCL yang valid: {d}"));
-    let doc = Document::parse(xml).map_err(|e| invalid(e.to_string()))?;
-    let root = doc.root_element().tag_name().name();
-    if root != "SCL" {
-        return Err(invalid(format!("root <{root}>, bukan <SCL>")));
-    }
-    Ok(doc)
+/// Baca dokumen SCL. Library menolak root selain `<SCL>` dan DOCTYPE.
+fn open(xml: &str) -> Result<Scl, SclError> {
+    Scl::parse(xml).map_err(|e| SclError::new(format!("File bukan SCL yang valid: {e}")))
 }
 
 /// `Communication/SubNetwork/ConnectedAP[iedName]/Address/P[type="IP"]`.
-fn ied_ip(root: Node, ied: &str) -> Option<String> {
-    root.descendants()
-        .filter(|n| is(*n, "ConnectedAP") && n.attribute("iedName") == Some(ied))
-        .flat_map(|ap| children(ap, "Address").flat_map(|a| children(a, "P")))
-        .find(|p| p.attribute("type") == Some("IP"))
-        .and_then(|p| p.text())
-        .map(|t| t.trim().to_string())
+fn ied_ip(scl: &Scl, ied: &str) -> Option<String> {
+    scl.communication
+        .sub_networks
+        .iter()
+        .flat_map(|sn| sn.connected_aps.iter())
+        .filter(|ap| ap.ied_name == ied)
+        .flat_map(|ap| ap.address.p.iter())
+        .find(|p| p.ty == "IP")
+        .map(|p| p.value.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
-fn select_ied<'a, 'i>(root: Node<'a, 'i>, name: Option<&str>) -> Result<Node<'a, 'i>, SclError> {
-    let ieds: Vec<_> = children(root, "IED").collect();
+fn select_ied<'a>(scl: &'a Scl, name: Option<&str>) -> Result<&'a Ied, SclError> {
     let choices = || {
-        let refs = ieds.iter().filter_map(|i| i.attribute("name")).map(|n| IedRef { name: n.into(), ip: ied_ip(root, n) });
-        Some(refs.collect::<Vec<_>>())
+        Some(
+            scl.ieds
+                .iter()
+                .map(|i| IedRef {
+                    name: i.name.clone(),
+                    ip: ied_ip(scl, &i.name),
+                })
+                .collect::<Vec<_>>(),
+        )
     };
     match name {
-        Some(n) => ieds
+        Some(n) => scl
+            .ieds
             .iter()
-            .copied()
-            .find(|i| i.attribute("name") == Some(n))
-            .ok_or_else(|| SclError { message: format!("IED {n} tidak ada di file"), ied_names: choices() }),
-        None if ieds.len() == 1 => Ok(ieds[0]),
-        None if ieds.is_empty() => Err(SclError::new("File SCL tidak berisi IED")),
-        None => Err(SclError { message: "Pilih IED".into(), ied_names: choices() }),
+            .find(|i| i.name == n)
+            .ok_or_else(|| SclError {
+                message: format!("IED {n} tidak ada di file"),
+                ied_names: choices(),
+            }),
+        None if scl.ieds.len() == 1 => Ok(&scl.ieds[0]),
+        None if scl.ieds.is_empty() => Err(SclError::new("File SCL tidak berisi IED")),
+        None => Err(SclError {
+            message: "Pilih IED".into(),
+            ied_names: choices(),
+        }),
     }
 }
 
-fn ldevices<'a, 'i>(ied: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
-    ied.descendants().filter(|n| is(*n, "LDevice"))
-}
-
-fn lns<'a, 'i>(ld: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
-    ld.children().filter(|c| is(*c, "LN0") || is(*c, "LN"))
-}
-
-/// Atribut `ldName` kalau ada, kalau tidak `<IED name><LDevice inst>`.
-fn ld_name(ied: &str, ld: Node) -> String {
-    ld.attribute("ldName").map_or_else(|| format!("{ied}{}", ld.attribute("inst").unwrap_or_default()), String::from)
-}
-
-/// prefix + lnClass + inst
-fn ln_name(ln: Node) -> String {
-    let a = |k: &'static str| ln.attribute(k).unwrap_or_default();
-    format!("{}{}{}", a("prefix"), a("lnClass"), a("inst"))
-}
-
-/// (`BR`/`RP`, nama instance). indexed (default true): libIEC61850 menamai instance name01..name<max>
-/// (`RptEnabled max`, default 1); `indexed="false"`: name apa adanya.
-fn rcb_instances(rc: Node, name: &str) -> (&'static str, Vec<String>) {
-    let tag = if rc.attribute("buffered") == Some("true") { "BR" } else { "RP" };
-    if rc.attribute("indexed") == Some("false") {
-        return (tag, vec![name.to_string()]);
-    }
-    let max = children(rc, "RptEnabled").next().and_then(|r| num::<u32>(r, "max")).unwrap_or(1).max(1);
-    (tag, (1..=max).map(|i| format!("{name}{i:02}")).collect())
+/// Logical Device satu IED, lewat semua AccessPoint.
+fn ldevices(ied: &Ied) -> impl Iterator<Item = &LDevice> {
+    ied.access_points
+        .iter()
+        .filter_map(|ap| ap.server.as_ref())
+        .flat_map(|s| s.ldevices.iter())
 }
 
 /// Jenis titik dari CDC. None = tidak didukung (cek SDO di dalamnya).
 fn classify(cdc: &str) -> Option<(Kind, &'static str)> {
     Some(match cdc {
-        "SPS" | "DPS" | "INS" | "ENS" | "SPC" | "DPC" | "INC" | "BSC" | "BCR" => {
-            (if cdc == "BCR" { Kind::Measurement } else { Kind::Status }, "ST")
-        }
+        "SPS" | "DPS" | "INS" | "ENS" | "SPC" | "DPC" | "INC" | "BSC" | "BCR" => (
+            if cdc == "BCR" {
+                Kind::Measurement
+            } else {
+                Kind::Status
+            },
+            "ST",
+        ),
         "MV" | "CMV" | "APC" => (Kind::Measurement, "MX"),
         _ => return None,
     })
@@ -188,85 +162,104 @@ fn is_controllable(cdc: &str) -> bool {
     matches!(cdc, "SPC" | "DPC" | "INC" | "APC" | "BSC")
 }
 
+/// Nilai `DOI/DAI[name]/Val` satu DO instance.
+fn dai_value<'a>(ln: &'a Ln, do_name: &str, da_name: &str) -> Option<&'a str> {
+    ln.dois
+        .iter()
+        .find(|d| d.name == do_name)?
+        .dais
+        .iter()
+        .find(|a| a.name == da_name)
+        .map(|a| a.val.trim())
+        .filter(|v| !v.is_empty())
+}
+
+/// Nilai `Val` default satu DA di DOType.
+fn da_default<'a>(t: &'a DoType, name: &str) -> Option<&'a str> {
+    t.das
+        .iter()
+        .find(|d| d.name == name)?
+        .vals
+        .first()
+        .map(|v| v.value.trim())
+        .filter(|v| !v.is_empty())
+}
+
 /// Parse SCL. `ied_name` wajib kalau file berisi lebih dari satu IED (SCD).
 pub fn parse(xml: &str, ied_name: Option<&str>) -> Result<SclIed, String> {
-    let doc = open(xml).map_err(|e| e.to_string())?;
-    let root = doc.root_element();
-    let ied = select_ied(root, ied_name).map_err(|e| e.to_string())?;
-    let ied_name = ied.attribute("name").unwrap_or_default().to_string();
-
-    // DataTypeTemplates
-    let templates = children(root, "DataTypeTemplates").next().ok_or("DataTypeTemplates tidak ada")?;
-    let ln_types: HashMap<&str, Vec<(&str, &str)>> = children(templates, "LNodeType")
-        .filter_map(|t| {
-            let dos = children(t, "DO").filter_map(|d| Some((d.attribute("name")?, d.attribute("type")?))).collect();
-            Some((t.attribute("id")?, dos))
-        })
-        .collect();
-    let do_types: HashMap<&str, DoType> = children(templates, "DOType")
-        .filter_map(|t| {
-            let das: Vec<_> = children(t, "DA").collect();
-            Some((
-                t.attribute("id")?,
-                DoType {
-                    cdc: t.attribute("cdc").unwrap_or_default(),
-                    has_oper: das.iter().any(|d| d.attribute("name") == Some("Oper") && d.attribute("fc") == Some("CO")),
-                    default_ctl_model: das.iter().find(|d| d.attribute("name") == Some("ctlModel")).and_then(|d| val_text(*d)),
-                    sdos: children(t, "SDO").filter_map(|s| Some((s.attribute("name")?, s.attribute("type")?))).collect(),
-                },
-            ))
-        })
-        .collect();
+    let scl = open(xml).map_err(|e| e.to_string())?;
+    let ied = select_ied(&scl, ied_name).map_err(|e| e.to_string())?;
+    let ied_name = ied.name.clone();
+    let tpl = &scl.data_type_templates;
+    if tpl.lnode_types.is_empty() && tpl.do_types.is_empty() {
+        return Err("DataTypeTemplates tidak ada".into());
+    }
 
     let mut found: Vec<(Kind, &'static str, String, String)> = Vec::new(); // (kind, fc, ref, cdc)
     let mut rcbs = Vec::new();
 
     for ld in ldevices(ied) {
-        let ld_name = ld_name(&ied_name, ld);
-        for ln in lns(ld) {
-            let ln_ref = format!("{ld_name}/{}", ln_name(ln));
+        let ld_name = ld.domain(&ied_name);
+        for ln in ld.all_lns() {
+            let ln_ref = format!("{ld_name}/{}", ln.name());
 
-            for rc in children(ln, "ReportControl") {
-                let Some(name) = rc.attribute("name") else { continue };
-                let (tag, instances) = rcb_instances(rc, name);
-                rcbs.push(format!("{ln_ref}.{tag}.{}", instances[0]));
+            for rc in &ln.report_controls {
+                if rc.name.is_empty() {
+                    continue;
+                }
+                let tag = if rc.is_buffered() { "BR" } else { "RP" };
+                // Instance pertama: yang dipakai FEP kalau tidak diubah manusia.
+                let first = rc.instances().remove(0);
+                rcbs.push(format!("{ln_ref}.{tag}.{first}"));
             }
 
-            let Some(dos) = ln.attribute("lnType").and_then(|t| ln_types.get(t)) else { continue };
-            for (do_name, do_type) in dos {
+            let Some(lnt) = tpl.find_lnode_type(&ln.ln_type) else {
+                continue;
+            };
+            for d in &lnt.dos {
                 // ctlModel instance (DOI/DAI) menimpa default dari tipe
-                let doi_ctl = children(ln, "DOI")
-                    .find(|d| d.attribute("name") == Some(*do_name))
-                    .and_then(|d| children(d, "DAI").find(|a| a.attribute("name") == Some("ctlModel")))
-                    .and_then(val_text);
-                walk_do(&do_types, &format!("{ln_ref}.{do_name}"), do_type, doi_ctl, &mut found);
+                let doi_ctl = dai_value(ln, &d.name, "ctlModel");
+                walk_do(
+                    tpl,
+                    &format!("{ln_ref}.{}", d.name),
+                    &d.ty,
+                    doi_ctl,
+                    &mut found,
+                );
             }
         }
     }
 
-    Ok(SclIed { points: assign_ioa(&ied_name, found)?, name: ied_name, rcbs })
+    Ok(SclIed {
+        points: assign_ioa(&ied_name, found)?,
+        name: ied_name,
+        rcbs,
+    })
 }
 
 fn walk_do(
-    types: &HashMap<&str, DoType>,
+    tpl: &DataTypeTemplates,
     reference: &str,
     type_id: &str,
     doi_ctl_model: Option<&str>,
     out: &mut Vec<(Kind, &'static str, String, String)>,
 ) {
-    let Some(t) = types.get(type_id) else { return };
-    match classify(t.cdc) {
+    let Some(t) = tpl.find_do_type(type_id) else {
+        return;
+    };
+    match classify(&t.cdc) {
         Some((kind, fc)) => {
-            out.push((kind, fc, reference.to_string(), t.cdc.to_string()));
-            let ctl_model = doi_ctl_model.or(t.default_ctl_model);
-            if is_controllable(t.cdc) && t.has_oper && ctl_model != Some("status-only") {
-                out.push((Kind::Control, "CO", reference.to_string(), t.cdc.to_string()));
+            out.push((kind, fc, reference.to_string(), t.cdc.clone()));
+            let has_oper = t.das.iter().any(|d| d.name == "Oper" && d.fc == "CO");
+            let ctl_model = doi_ctl_model.or_else(|| da_default(t, "ctlModel"));
+            if is_controllable(&t.cdc) && has_oper && ctl_model != Some("status-only") {
+                out.push((Kind::Control, "CO", reference.to_string(), t.cdc.clone()));
             }
         }
         // CDC komposit (WYE, DEL, ...): turun ke SDO (mis. PhV.phsA bertipe CMV)
         None => {
-            for (sdo, sdo_type) in &t.sdos {
-                walk_do(types, &format!("{reference}.{sdo}"), sdo_type, None, out);
+            for sdo in &t.sdos {
+                walk_do(tpl, &format!("{reference}.{}", sdo.name), &sdo.ty, None, out);
             }
         }
     }
@@ -276,21 +269,43 @@ fn walk_do(
 fn make_tag(reference: &str, kind: Kind) -> String {
     let base: String = reference
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    if kind == Kind::Control { format!("{base}_CO") } else { base }
+    if kind == Kind::Control {
+        format!("{base}_CO")
+    } else {
+        base
+    }
 }
 
-fn assign_ioa(ied: &str, found: Vec<(Kind, &'static str, String, String)>) -> Result<Vec<SclPoint>, String> {
+fn assign_ioa(
+    ied: &str,
+    found: Vec<(Kind, &'static str, String, String)>,
+) -> Result<Vec<SclPoint>, String> {
     let mut next = [IOA_STATUS, IOA_MEASUREMENT, IOA_CONTROL];
     let mut points = Vec::with_capacity(found.len());
     for (kind, fc, reference, cdc) in found {
         let slot = &mut next[kind as usize];
         let base = [IOA_STATUS, IOA_MEASUREMENT, IOA_CONTROL][kind as usize];
         if *slot > base + RANGE - 1 {
-            return Err(format!("IED {ied}: titik {kind:?} lebih dari {RANGE}, rentang IOA tidak cukup"));
+            return Err(format!(
+                "IED {ied}: titik {kind:?} lebih dari {RANGE}, rentang IOA tidak cukup"
+            ));
         }
-        points.push(SclPoint { ioa: *slot, tag: make_tag(&reference, kind), object_reference: reference, fc, cdc, kind });
+        points.push(SclPoint {
+            ioa: *slot,
+            tag: make_tag(&reference, kind),
+            object_reference: reference,
+            fc,
+            cdc,
+            kind,
+        });
         *slot += 1;
     }
     points.sort_by_key(|p| p.ioa);
@@ -325,176 +340,334 @@ pub struct SclCatalog {
     pub result: BrowseResult,
 }
 
-struct Types<'a, 'i> {
-    ln: HashMap<&'a str, Node<'a, 'i>>,
-    dos: HashMap<&'a str, Node<'a, 'i>>,
-}
-
-fn type_index<'a, 'i>(tpl: Option<Node<'a, 'i>>, tag: &'static str) -> HashMap<&'a str, Node<'a, 'i>> {
-    tpl.into_iter().flat_map(move |t| children(t, tag)).filter_map(|n| Some((n.attribute("id")?, n))).collect()
-}
-
 fn type_error(reference: &str, kind: &str, id: &str) -> BrowseError {
-    BrowseError { reference: reference.into(), error: format!("{kind} {id:?} tidak ada di DataTypeTemplates") }
+    BrowseError {
+        reference: reference.into(),
+        error: format!("{kind} {id:?} tidak ada di DataTypeTemplates"),
+    }
+}
+
+/// Atribut yang kosong di SCL = tidak diisi.
+fn opt(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_string())
 }
 
 /// Katalog model IED dari SCL (event SCL_IMPORT). Tipe yang tidak ada -> objek dilewati + `errors`.
 pub fn catalog(xml: &str, ied_name: Option<&str>) -> Result<SclCatalog, SclError> {
-    let doc = open(xml)?;
-    let root = doc.root_element();
-    let ied = select_ied(root, ied_name)?;
-    let name = ied.attribute("name").unwrap_or_default();
-    let attr = |k: &'static str| ied.attribute(k).map(String::from);
+    let scl = open(xml)?;
+    let ied = select_ied(&scl, ied_name)?;
     let info = IedInfo {
-        name: name.into(),
-        manufacturer: attr("manufacturer"),
-        ied_type: attr("type"),
-        config_version: attr("configVersion"),
-        ip: ied_ip(root, name),
+        name: ied.name.clone(),
+        manufacturer: opt(&ied.manufacturer),
+        ied_type: opt(&ied.ty),
+        config_version: opt(&ied.config_version),
+        ip: ied_ip(&scl, &ied.name),
     };
-    let tpl = children(root, "DataTypeTemplates").next();
-    let types = Types { ln: type_index(tpl, "LNodeType"), dos: type_index(tpl, "DOType") };
-    let lds: HashMap<&str, String> = ldevices(ied).map(|ld| (ld.attribute("inst").unwrap_or_default(), ld_name(name, ld))).collect();
+    let tpl = &scl.data_type_templates;
+    // ldInst -> nama domain, untuk FCDA yang menyebut LD lain.
+    let lds: HashMap<&str, String> = ldevices(ied)
+        .map(|ld| (ld.inst.as_str(), ld.domain(&ied.name)))
+        .collect();
 
     let mut out = BrowseResult::default();
     let mut config_revs = Vec::new();
     for ld in ldevices(ied) {
-        let ld_ref = ld_name(name, ld);
-        for ln in lns(ld) {
-            let ln_ref = format!("{ld_ref}/{}", ln_name(ln));
-            ln_objects(&types, ln, &ln_ref, &mut out);
-            reports(ln, &ln_ref, name, &lds, &mut out);
-            if is(ln, "LN0") {
-                if let Some(v) = named(ln, "DOI", "NamPlt").and_then(|d| dai(d, "configRev")) {
-                    config_revs.push(ConfigRev { ld: ld_ref.clone(), reference: format!("{ln_ref}.NamPlt.configRev"), value: v.into() });
+        let ld_ref = ld.domain(&ied.name);
+        let ln0_name = ld.ln0.as_ref().map(Ln::name);
+        for ln in ld.all_lns() {
+            let ln_ref = format!("{ld_ref}/{}", ln.name());
+            ln_objects(tpl, ln, &ln_ref, &mut out);
+            reports(ln, &ln_ref, &ied.name, &lds, &mut out);
+            if ln0_name.as_deref() == Some(&ln.name()) {
+                if let Some(v) = dai_value(ln, "NamPlt", "configRev") {
+                    config_revs.push(ConfigRev {
+                        ld: ld_ref.clone(),
+                        reference: format!("{ln_ref}.NamPlt.configRev"),
+                        value: v.into(),
+                    });
                 }
             }
         }
     }
-    Ok(SclCatalog { ied: info, config_revs, result: out })
+    Ok(SclCatalog {
+        ied: info,
+        config_revs,
+        result: out,
+    })
 }
 
 /// DO satu LN, urut nama (sama dengan browse).
-fn ln_objects(types: &Types, ln: Node, ln_ref: &str, out: &mut BrowseResult) {
-    let ln_type = ln.attribute("lnType").unwrap_or_default();
-    let Some(t) = types.ln.get(ln_type) else {
-        return out.errors.push(type_error(ln_ref, "LNodeType", ln_type));
+fn ln_objects(tpl: &DataTypeTemplates, ln: &Ln, ln_ref: &str, out: &mut BrowseResult) {
+    let Some(t) = tpl.find_lnode_type(&ln.ln_type) else {
+        return out
+            .errors
+            .push(type_error(ln_ref, "LNodeType", &ln.ln_type));
     };
-    let mut dos: Vec<_> = children(*t, "DO").filter_map(|d| Some((d.attribute("name")?, d.attribute("type")?))).collect();
+    let mut dos: Vec<(&str, &str)> = t
+        .dos
+        .iter()
+        .map(|d| (d.name.as_str(), d.ty.as_str()))
+        .collect();
     dos.sort_by_key(|(n, _)| *n);
     for (do_name, do_type) in dos {
-        walk_do(types, &format!("{ln_ref}.{do_name}"), do_type, named(ln, "DOI", do_name), 0, out);
+        let inst = Instance::of(ln, do_name);
+        walk_catalog(tpl, &format!("{ln_ref}.{do_name}"), do_type, inst, 0, out);
+    }
+}
+
+/// Nilai instance (DOI/DAI, atau SDI/DAI di dalamnya) untuk satu DO atau sub-DO.
+///
+/// Dipisah dari DOType karena nilai instance MENIMPA `Val` default di tipe: dua IED dengan tipe
+/// yang sama bisa punya ctlModel berbeda, dan itu menentukan apakah objeknya bisa dikontrol.
+#[derive(Clone, Copy, Default)]
+struct Instance<'a> {
+    dais: Option<&'a [iec61850_scl::Dai]>,
+    sdis: Option<&'a [iec61850_scl::Sdi]>,
+}
+
+impl<'a> Instance<'a> {
+    fn of(ln: &'a Ln, do_name: &str) -> Self {
+        match ln.dois.iter().find(|d| d.name == do_name) {
+            Some(doi) => Self {
+                dais: Some(&doi.dais),
+                sdis: Some(&doi.sdis),
+            },
+            None => Self::default(),
+        }
+    }
+
+    fn child(self, sdo: &str) -> Self {
+        match self.sdis.and_then(|s| s.iter().find(|x| x.name == sdo)) {
+            Some(sdi) => Self {
+                dais: Some(&sdi.dais),
+                sdis: Some(&sdi.sdis),
+            },
+            None => Self::default(),
+        }
+    }
+
+    fn value(self, name: &str) -> Option<&'a str> {
+        self.dais?
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| a.val.trim())
+            .filter(|v| !v.is_empty())
     }
 }
 
 /// DO yang punya DA di FC mapping -> satu objek per FC (urutan FCS), CDC dari DOType. Tidak punya -> turun
-/// ke SDO (mis. WYE.phsA bertipe CMV), maks MAX_DEPTH, sama dengan browse. `inst` = DOI/SDI instance.
-fn walk_do(types: &Types, r: &str, type_id: &str, inst: Option<Node>, depth: usize, out: &mut BrowseResult) {
-    let Some(t) = types.dos.get(type_id) else {
+/// ke SDO (mis. WYE.phsA bertipe CMV), maks MAX_DEPTH, sama dengan browse.
+fn walk_catalog(
+    tpl: &DataTypeTemplates,
+    r: &str,
+    type_id: &str,
+    inst: Instance,
+    depth: usize,
+    out: &mut BrowseResult,
+) {
+    let Some(t) = tpl.find_do_type(type_id) else {
         return out.errors.push(type_error(r, "DOType", type_id));
     };
-    let das: Vec<Node> = children(*t, "DA").collect();
-    let fcs: Vec<&str> = FCS.iter().copied().filter(|fc| das.iter().any(|d| d.attribute("fc") == Some(*fc))).collect();
+    let fcs: Vec<&str> = FCS
+        .iter()
+        .copied()
+        .filter(|fc| t.das.iter().any(|d| d.fc == *fc))
+        .collect();
     if !fcs.is_empty() {
-        let cdc = t.attribute("cdc").filter(|c| !c.is_empty()).map(String::from);
+        let cdc = opt(&t.cdc);
         for fc in fcs {
-            let control = (fc == "CO").then(|| control_info(&das, inst));
-            out.objects.push(BrowseObject { object_reference: r.into(), fc: fc.into(), cdc: cdc.clone(), control });
+            let control = (fc == "CO").then(|| control_info(t, inst));
+            out.objects.push(BrowseObject {
+                object_reference: r.into(),
+                fc: fc.into(),
+                cdc: cdc.clone(),
+                control,
+            });
         }
         return;
     }
     if depth >= MAX_DEPTH {
         return;
     }
-    let mut sdos: Vec<_> = children(*t, "SDO").filter_map(|d| Some((d.attribute("name")?, d.attribute("type")?))).collect();
+    let mut sdos: Vec<(&str, &str)> = t
+        .sdos
+        .iter()
+        .map(|d| (d.name.as_str(), d.ty.as_str()))
+        .collect();
     sdos.sort_by_key(|(n, _)| *n);
     for (sdo, sdo_type) in sdos {
-        walk_do(types, &format!("{r}.{sdo}"), sdo_type, inst.and_then(|i| named(i, "SDI", sdo)), depth + 1, out);
+        walk_catalog(
+            tpl,
+            &format!("{r}.{sdo}"),
+            sdo_type,
+            inst.child(sdo),
+            depth + 1,
+            out,
+        );
     }
 }
 
 /// Nilai DA: instance (DOI/DAI) menimpa `Val` default di DOType.
-fn da_value<'a>(das: &[Node<'a, '_>], inst: Option<Node<'a, '_>>, name: &str) -> Option<&'a str> {
-    inst.and_then(|i| dai(i, name)).or_else(|| das.iter().find(|d| d.attribute("name") == Some(name)).and_then(|d| val_text(*d)))
+fn da_value<'a>(t: &'a DoType, inst: Instance<'a>, name: &str) -> Option<&'a str> {
+    inst.value(name).or_else(|| da_default(t, name))
 }
 
-fn control_info(das: &[Node], inst: Option<Node>) -> ControlInfo {
-    let has = |n: &str| das.iter().any(|d| d.attribute("name") == Some(n) && d.attribute("fc") == Some("CO"));
+fn control_info(t: &DoType, inst: Instance) -> ControlInfo {
+    let has = |n: &str| t.das.iter().any(|d| d.name == n && d.fc == "CO");
     ControlInfo {
         // teks enum SCL = teks kolom ctl_model; angka (jarang) diubah dengan tabel yang sama dengan browse
-        ctl_model: da_value(das, inst, "ctlModel").map(|v| v.parse().map_or_else(|_| v.to_string(), ctl_model_name)),
-        sbo_timeout_ms: da_value(das, inst, "sboTimeout").and_then(|v| v.parse().ok()),
+        ctl_model: da_value(t, inst, "ctlModel")
+            .map(|v| v.parse().map_or_else(|_| v.to_string(), ctl_model_name)),
+        sbo_timeout_ms: da_value(t, inst, "sboTimeout").and_then(|v| v.parse().ok()),
         sbow: has("SBOw"),
         oper: has("Oper"),
         cancel: has("Cancel"),
     }
 }
 
-/// `true`/`1` -> true, tidak ada -> `default`.
-fn flag(n: Node, k: &str, default: bool) -> bool {
-    n.attribute(k).map_or(default, |v| v == "true" || v == "1")
+/// `true`/`1` -> true, kosong -> `default`.
+fn flag(v: &str, default: bool) -> bool {
+    match v.trim() {
+        "" => default,
+        s => s == "true" || s == "1",
+    }
 }
 
-fn num<T: std::str::FromStr>(n: Node, k: &str) -> Option<T> {
-    n.attribute(k).and_then(|v| v.trim().parse().ok())
+fn num<T: std::str::FromStr>(v: &str) -> Option<T> {
+    v.trim().parse().ok()
 }
 
 /// FCDA -> `{object_reference, fc}` (`LD/LN.DO[.DA]`, sama dengan anggota dataset browse).
-fn fcda(f: Node, ied: &str, lds: &HashMap<&str, String>) -> DatasetMember {
-    let a = |k: &'static str| f.attribute(k).unwrap_or_default();
-    let ld = lds.get(a("ldInst")).cloned().unwrap_or_else(|| format!("{ied}{}", a("ldInst")));
-    let mut r = format!("{ld}/{}{}{}.{}", a("prefix"), a("lnClass"), a("lnInst"), a("doName"));
-    if !a("daName").is_empty() {
+fn fcda(f: &iec61850_scl::Fcda, ied: &str, lds: &HashMap<&str, String>) -> DatasetMember {
+    let ld = lds
+        .get(f.ld_inst.as_str())
+        .cloned()
+        .unwrap_or_else(|| format!("{ied}{}", f.ld_inst));
+    let mut r = format!(
+        "{ld}/{}{}{}.{}",
+        f.prefix, f.ln_class, f.ln_inst, f.do_name
+    );
+    if !f.da_name.is_empty() {
         r.push('.');
-        r.push_str(a("daName"));
+        r.push_str(&f.da_name);
     }
-    DatasetMember { object_reference: r, fc: a("fc").into() }
+    DatasetMember {
+        object_reference: r,
+        fc: f.fc.clone(),
+    }
+}
+
+/// Nama OptFields yang true, urutan tetap karena masuk ke JSON SCL_IMPORT.
+fn opt_flds_text(o: &iec61850_scl::OptFields) -> String {
+    [
+        ("seqNum", o.seq_num.as_str()),
+        ("timeStamp", o.time_stamp.as_str()),
+        ("dataSet", o.data_set.as_str()),
+        ("reasonCode", o.reason_code.as_str()),
+        ("dataRef", o.data_ref.as_str()),
+        ("entryID", o.entry_id.as_str()),
+        ("configRef", o.config_ref.as_str()),
+        ("bufOvfl", o.buf_ovfl.as_str()),
+    ]
+    .into_iter()
+    .filter(|(_, v)| flag(v, false))
+    .map(|(n, _)| n)
+    .collect::<Vec<_>>()
+    .join(",")
+}
+
+/// Nama TrgOps yang true. `period` = integrity; `gi` default true kalau TrgOps ada.
+fn trg_ops_text(rc: &ReportControl) -> String {
+    let t = &rc.trg_ops;
+    [
+        ("dchg", t.dchg.as_str(), false),
+        ("qchg", t.qchg.as_str(), false),
+        ("dupd", t.dupd.as_str(), false),
+        ("integrity", t.period.as_str(), false),
+        ("gi", t.gi.as_str(), true),
+    ]
+    .into_iter()
+    .filter(|(_, v, d)| flag(v, *d))
+    .map(|(n, _, _)| n)
+    .collect::<Vec<_>>()
+    .join(",")
 }
 
 /// DataSet + ReportControl satu LN -> `rcbs` (satu per instance).
-fn reports(ln: Node, ln_ref: &str, ied: &str, lds: &HashMap<&str, String>, out: &mut BrowseResult) {
-    let datasets: HashMap<&str, Vec<DatasetMember>> = children(ln, "DataSet")
-        .filter_map(|ds| Some((ds.attribute("name")?, children(ds, "FCDA").map(|f| fcda(f, ied, lds)).collect::<Vec<_>>())))
+fn reports(
+    ln: &Ln,
+    ln_ref: &str,
+    ied: &str,
+    lds: &HashMap<&str, String>,
+    out: &mut BrowseResult,
+) {
+    let datasets: HashMap<&str, Vec<DatasetMember>> = ln
+        .data_sets
+        .iter()
+        .map(|ds| {
+            (
+                ds.name.as_str(),
+                ds.fcdas.iter().map(|f| fcda(f, ied, lds)).collect(),
+            )
+        })
         .collect();
-    for rc in children(ln, "ReportControl") {
-        let Some(name) = rc.attribute("name") else { continue };
-        let (tag, instances) = rcb_instances(rc, name);
-        let dat_set = rc.attribute("datSet").filter(|d| !d.is_empty());
-        let members = match dat_set.map(|d| (d, datasets.get(d))) {
+    for rc in &ln.report_controls {
+        if rc.name.is_empty() {
+            continue;
+        }
+        let tag = if rc.is_buffered() { "BR" } else { "RP" };
+        let dat_set = opt(&rc.dat_set);
+        let members = match dat_set.as_deref().map(|d| (d, datasets.get(d))) {
             Some((_, Some(m))) => m.clone(),
             Some((d, None)) => {
-                out.errors.push(BrowseError { reference: format!("{ln_ref}.{tag}.{name}"), error: format!("DataSet {d:?} tidak ada") });
+                out.errors.push(BrowseError {
+                    reference: format!("{ln_ref}.{tag}.{}", rc.name),
+                    error: format!("DataSet {d:?} tidak ada"),
+                });
                 Vec::new()
             }
             None => Vec::new(),
         };
-        let trg = children(rc, "TrgOps").next();
-        // period = integrity; gi default true (skema SCL) kalau TrgOps ada
-        let trg_ops = [("dchg", "dchg", false), ("qchg", "qchg", false), ("dupd", "dupd", false), ("period", "integrity", false), ("gi", "gi", true)]
-            .into_iter()
-            .filter(|(k, _, d)| trg.is_some_and(|t| flag(t, k, *d)))
-            .map(|(_, n, _)| n)
-            .collect::<Vec<_>>()
-            .join(",");
-        let opt_flds = children(rc, "OptFields").next().map(|o| {
-            ["seqNum", "timeStamp", "dataSet", "reasonCode", "dataRef", "entryID", "configRef", "bufOvfl"]
-                .into_iter()
-                .filter(|k| flag(o, k, false))
-                .collect::<Vec<_>>()
-                .join(",")
-        });
-        for inst in instances {
+        // TrgOps kosong seluruhnya berarti elemennya tidak ada di SCL.
+        let has_trg_ops = [
+            &rc.trg_ops.dchg,
+            &rc.trg_ops.qchg,
+            &rc.trg_ops.dupd,
+            &rc.trg_ops.period,
+            &rc.trg_ops.gi,
+        ]
+        .iter()
+        .any(|v| !v.is_empty());
+        let trg_ops = if has_trg_ops {
+            trg_ops_text(rc)
+        } else {
+            String::new()
+        };
+        let opt_flds = opt_flds_text(&rc.opt_fields);
+        let has_opt_flds = [
+            &rc.opt_fields.seq_num,
+            &rc.opt_fields.time_stamp,
+            &rc.opt_fields.data_set,
+            &rc.opt_fields.reason_code,
+            &rc.opt_fields.data_ref,
+            &rc.opt_fields.entry_id,
+            &rc.opt_fields.config_ref,
+            &rc.opt_fields.buf_ovfl,
+        ]
+        .iter()
+        .any(|v| !v.is_empty());
+        for inst in rc.instances() {
             out.rcbs.push(RcbInfo {
                 reference: format!("{ln_ref}.{tag}.{inst}"),
                 buffered: tag == "BR",
-                dataset: dat_set.map(|d| format!("{ln_ref}.{d}")),
-                rpt_id: rc.attribute("rptID").filter(|r| !r.is_empty()).map(String::from),
+                dataset: dat_set.as_deref().map(|d| format!("{ln_ref}.{d}")),
+                rpt_id: opt(&rc.rpt_id),
                 rpt_ena: None, // tidak diketahui dari SCL
                 trg_ops: trg_ops.clone(),
-                intg_pd_ms: num(rc, "intgPd").unwrap_or(0),
-                conf_rev: num(rc, "confRev"),
-                buf_tm_ms: num(rc, "bufTime"),
-                opt_flds: opt_flds.clone(),
+                intg_pd_ms: num(&rc.intg_pd).unwrap_or(0),
+                conf_rev: num(&rc.conf_rev),
+                buf_tm_ms: num(&rc.buf_time),
+                opt_flds: has_opt_flds.then(|| opt_flds.clone()),
                 members: members.clone(),
             });
         }
@@ -508,7 +681,11 @@ fn sql_str(s: &str) -> String {
 /// SQL usulan (pola sama dengan migrations/seed_simulator.sql).
 pub fn to_sql(ied: &SclIed, id_rtu: i32, source: &str) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "-- Dibuat oleh scl-import dari {source}, IED {}, id_rtu {id_rtu}.", ied.name);
+    let _ = writeln!(
+        s,
+        "-- Dibuat oleh scl-import dari {source}, IED {}, id_rtu {id_rtu}.",
+        ied.name
+    );
     s.push_str("-- USULAN: REVIEW dulu (tag, titik yang tidak perlu) sebelum dijalankan. Hanya DB lokal/dev.\n");
     s.push_str("-- Baris iec61850s untuk RTU ini dibuat lewat form GRITA, tidak di sini.\n\nBEGIN;\n\n");
     s.push_str("CREATE TEMP TABLE scl_points (ioa INTEGER, tag TEXT, object_reference TEXT, fc TEXT, cdc TEXT) ON COMMIT DROP;\n\n");
@@ -517,7 +694,16 @@ pub fn to_sql(ied: &SclIed, id_rtu: i32, source: &str) -> String {
         let rows: Vec<String> = ied
             .points
             .iter()
-            .map(|p| format!("    ({}, {}, {}, '{}', '{}')", p.ioa, sql_str(&p.tag), sql_str(&p.object_reference), p.fc, p.cdc))
+            .map(|p| {
+                format!(
+                    "    ({}, {}, {}, '{}', '{}')",
+                    p.ioa,
+                    sql_str(&p.tag),
+                    sql_str(&p.object_reference),
+                    p.fc,
+                    p.cdc
+                )
+            })
             .collect();
         s.push_str(&rows.join(",\n"));
         s.push_str(";\n\n");
@@ -536,7 +722,11 @@ pub fn to_sql(ied: &SclIed, id_rtu: i32, source: &str) -> String {
         s.push_str("\n-- RCB yang ada di SCL (instance pertama). Aktifkan yang dipakai saja (hapus `--`).\n");
         s.push_str("-- trg_ops/intg_pd_ms NULL = pakai setting IED.\n");
         for r in &ied.rcbs {
-            let _ = writeln!(s, "-- INSERT INTO iec61850_report_controls (id_rtu, rcb_reference) VALUES ({id_rtu}, {});", sql_str(r));
+            let _ = writeln!(
+                s,
+                "-- INSERT INTO iec61850_report_controls (id_rtu, rcb_reference) VALUES ({id_rtu}, {});",
+                sql_str(r)
+            );
         }
     }
     s.push_str("\nCOMMIT;\n");
@@ -546,11 +736,14 @@ pub fn to_sql(ied: &SclIed, id_rtu: i32, source: &str) -> String {
 pub fn to_csv(ied: &SclIed, id_rtu: i32) -> String {
     let mut s = String::from("id_rtu,ioa,tag,object_reference,fc,cdc\n");
     for p in &ied.points {
-        let _ = writeln!(s, "{id_rtu},{},{},{},{},{}", p.ioa, p.tag, p.object_reference, p.fc, p.cdc);
+        let _ = writeln!(
+            s,
+            "{id_rtu},{},{},{},{},{}",
+            p.ioa, p.tag, p.object_reference, p.fc, p.cdc
+        );
     }
     s
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

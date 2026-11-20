@@ -2,7 +2,7 @@
 //! Dipakai saat commissioning untuk memastikan dataset terbaca dan nilainya masuk akal.
 //!
 //! Pemakaian: poll [host] [port] [dataset_ref ...]
-//! Default  : ied-sim-1 102 simpleIOGenericIO/LLN0.Measurements simpleIOGenericIO/LLN0.Events2
+//! Default  : ied-sim-1 102 SIMIED1/LLN0.StatusDS   (ied_simulator di docker-compose.sim.yml)
 //!
 //! Env (opsional):
 //!   POLL_INTERVAL_MS     default 2000   jeda antar siklus
@@ -42,10 +42,7 @@ fn run() -> Result<(), String> {
         .map_or(Ok(102), |p| p.parse().map_err(|_| "port tidak valid".to_string()))?;
     let mut refs: Vec<String> = args.collect();
     if refs.is_empty() {
-        refs = vec![
-            "simpleIOGenericIO/LLN0.Measurements".into(),
-            "simpleIOGenericIO/LLN0.Events2".into(),
-        ];
+        refs = vec!["SIMIED1/LLN0.StatusDS".into()];
     }
 
     let interval = Duration::from_millis(env_or("POLL_INTERVAL_MS", 2000)?);

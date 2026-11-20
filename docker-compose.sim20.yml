@@ -3,7 +3,10 @@
 #   docker compose -f docker-compose.sim20.yml up -d --build
 # Seed DB: migrations/seed_sim20.sql. Skrip uji: scripts/uji_konek_serentak.sh
 x-ied-sim: &ied-sim
-  build: { context: ., dockerfile: docker/Dockerfile.dev, target: ied-sim }
+  build:
+    context: ..
+    dockerfile: iconics-fep-iec61850/docker/Dockerfile.dev
+    target: ied-sim
   image: fep61850-ied-sim
   restart: unless-stopped
   stop_signal: SIGINT
@@ -11,61 +14,81 @@ x-ied-sim: &ied-sim
 services:
   ied-sim-101:
     <<: *ied-sim
+    command: ["--name", "SIMIED101", "--mms", "0.0.0.0:102", "--appid", "0x1001"]
     ports: ["10201:102"]
   ied-sim-102:
     <<: *ied-sim
+    command: ["--name", "SIMIED102", "--mms", "0.0.0.0:102", "--appid", "0x1002"]
     ports: ["10202:102"]
   ied-sim-103:
     <<: *ied-sim
+    command: ["--name", "SIMIED103", "--mms", "0.0.0.0:102", "--appid", "0x1003"]
     ports: ["10203:102"]
   ied-sim-104:
     <<: *ied-sim
+    command: ["--name", "SIMIED104", "--mms", "0.0.0.0:102", "--appid", "0x1004"]
     ports: ["10204:102"]
   ied-sim-105:
     <<: *ied-sim
+    command: ["--name", "SIMIED105", "--mms", "0.0.0.0:102", "--appid", "0x1005"]
     ports: ["10205:102"]
   ied-sim-106:
     <<: *ied-sim
+    command: ["--name", "SIMIED106", "--mms", "0.0.0.0:102", "--appid", "0x1006"]
     ports: ["10206:102"]
   ied-sim-107:
     <<: *ied-sim
+    command: ["--name", "SIMIED107", "--mms", "0.0.0.0:102", "--appid", "0x1007"]
     ports: ["10207:102"]
   ied-sim-108:
     <<: *ied-sim
+    command: ["--name", "SIMIED108", "--mms", "0.0.0.0:102", "--appid", "0x1008"]
     ports: ["10208:102"]
   ied-sim-109:
     <<: *ied-sim
+    command: ["--name", "SIMIED109", "--mms", "0.0.0.0:102", "--appid", "0x1009"]
     ports: ["10209:102"]
   ied-sim-110:
     <<: *ied-sim
+    command: ["--name", "SIMIED110", "--mms", "0.0.0.0:102", "--appid", "0x100a"]
     ports: ["10210:102"]
   ied-sim-111:
     <<: *ied-sim
+    command: ["--name", "SIMIED111", "--mms", "0.0.0.0:102", "--appid", "0x100b"]
     ports: ["10211:102"]
   ied-sim-112:
     <<: *ied-sim
+    command: ["--name", "SIMIED112", "--mms", "0.0.0.0:102", "--appid", "0x100c"]
     ports: ["10212:102"]
   ied-sim-113:
     <<: *ied-sim
+    command: ["--name", "SIMIED113", "--mms", "0.0.0.0:102", "--appid", "0x100d"]
     ports: ["10213:102"]
   ied-sim-114:
     <<: *ied-sim
+    command: ["--name", "SIMIED114", "--mms", "0.0.0.0:102", "--appid", "0x100e"]
     ports: ["10214:102"]
   ied-sim-115:
     <<: *ied-sim
+    command: ["--name", "SIMIED115", "--mms", "0.0.0.0:102", "--appid", "0x100f"]
     ports: ["10215:102"]
   ied-sim-116:
     <<: *ied-sim
+    command: ["--name", "SIMIED116", "--mms", "0.0.0.0:102", "--appid", "0x1010"]
     ports: ["10216:102"]
   ied-sim-117:
     <<: *ied-sim
+    command: ["--name", "SIMIED117", "--mms", "0.0.0.0:102", "--appid", "0x1011"]
     ports: ["10217:102"]
   ied-sim-118:
     <<: *ied-sim
+    command: ["--name", "SIMIED118", "--mms", "0.0.0.0:102", "--appid", "0x1012"]
     ports: ["10218:102"]
   ied-sim-119:
     <<: *ied-sim
+    command: ["--name", "SIMIED119", "--mms", "0.0.0.0:102", "--appid", "0x1013"]
     ports: ["10219:102"]
   ied-sim-120:
     <<: *ied-sim
+    command: ["--name", "SIMIED120", "--mms", "0.0.0.0:102", "--appid", "0x1014"]
     ports: ["10220:102"]

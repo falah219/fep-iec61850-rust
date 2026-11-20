@@ -142,8 +142,6 @@ impl Clone for FormulaResolver {
     }
 }
 
-unsafe impl Send for FormulaResolver {}
-unsafe impl Sync for FormulaResolver {}
 
 fn apply_scaling(
     value: f64,

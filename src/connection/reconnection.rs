@@ -5,18 +5,23 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::runtime::Handle;
 use tracing::{info, warn};
 
 use crate::iec61850::acquisition::{session, Ctl, End, RtuCtx};
 
 /// Loop: konek, akuisisi sampai putus, tunggu `reconnect_time_ms`, ulangi. Berhenti saat Ctl::Stop.
 /// `reconnect_retry_count` = 0 berarti tanpa batas.
-pub fn run_ied(ctx: Arc<RtuCtx>, rx: Receiver<Ctl>) {
+///
+/// `runtime` = handle runtime Tokio proses: thread ini di luar runtime, jadi setiap request MMS
+/// dijalankan lewat handle itu, dan report datang dari thread runtime — persis seperti dulu report
+/// datang dari thread penerima libIEC61850.
+pub fn run_ied(ctx: Arc<RtuCtx>, rx: Receiver<Ctl>, runtime: Handle) {
     let r = &ctx.rtu;
     let producer = &ctx.publisher.producer;
     let mut failures: u32 = 0;
     loop {
-        let result = session(&ctx, &rx);
+        let result = session(&ctx, &rx, &runtime);
         let was_connected = ctx.connected.swap(false, Ordering::SeqCst);
         if was_connected {
             producer.send_status(&r.ip_address, r.id_rtu, 0);

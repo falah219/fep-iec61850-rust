@@ -16,10 +16,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use super::client::{cstring, fc_from_str, Ied, Rcb, SpecNode, SpecType};
+use iec61850_model::FunctionalConstraint as Fc;
+
+use super::client::{as_i64, spec_type_of, Ied, Rcb, SpecNode, SpecType};
 use super::mapper::trg_ops_text;
+use super::reference::parse_fc;
 use crate::error::{Iec61850Error, Result};
-use crate::ffi;
 
 /// FC yang bisa dimapping (CHECK `functional_constraint` di `master_datapoint_iec61850s`).
 pub(crate) const FCS: [&str; 4] = ["ST", "MX", "CO", "SP"];
@@ -142,7 +144,7 @@ pub fn ctl_model_name(v: i64) -> String {
 
 /// IED menjawab "tidak ada" / spec kosong: node ini memang tidak punya FC / atribut tsb.
 fn is_absent(e: &Iec61850Error) -> bool {
-    e.is_server_response() || e.code().is_none()
+    e.is_server_response() || e.kind().is_none()
 }
 
 /// Browse bertahap. `start` (daftar LD/LN) lalu `step` berulang sampai true, lalu `finish`.
@@ -204,7 +206,8 @@ impl BrowseJob {
         let mut specs = Vec::new();
         let mut failed: Vec<(&'static str, String)> = Vec::new();
         for fc in FCS {
-            match ied.variable_spec(&ln_ref, fc_from_str(fc)?) {
+            let constraint = parse_fc(fc).ok_or_else(|| format!("FC tidak dikenal: {fc}"))?;
+            match ied.variable_spec(&ln_ref, &constraint) {
                 Ok(s) => specs.push((fc, s.tree())),
                 Err(e) if is_absent(&e) => {}
                 Err(e) if e.is_connection_lost() => return Err(e),
@@ -251,8 +254,9 @@ impl BrowseJob {
     }
 
     fn rcbs(&mut self, ied: &Ied, ln_ref: &str) -> Result<()> {
-        for (class, tag) in [(ffi::ACSI_CLASS_BRCB, "BR"), (ffi::ACSI_CLASS_URCB, "RP")] {
-            let names = match ied.logical_node_directory(ln_ref, class) {
+        let (ld, ln) = ln_ref.split_once('/').unwrap_or(("", ln_ref));
+        for (buffered, tag) in [(true, "BR"), (false, "RP")] {
+            let names = match ied.report_control_blocks(ld, ln, buffered) {
                 Ok(n) => n,
                 Err(e) if e.is_connection_lost() => return Err(e),
                 Err(e) => {
@@ -386,8 +390,8 @@ fn fill_stval_types(ied: &Ied, prefix: &str, node: &mut SpecNode, depth: usize, 
     for d in node.children.iter_mut() {
         let r = format!("{prefix}.{}", d.name);
         if let Some(sv) = d.children.iter_mut().find(|c| c.name == "stVal") {
-            match ied.read_object(&cstring(&format!("{r}.stVal"))?, ffi::IEC61850_FC_ST) {
-                Ok(v) => sv.ty = v.spec_type(),
+            match ied.read_object(&format!("{r}.stVal"), &Fc::Status) {
+                Ok(v) => sv.ty = spec_type_of(&v),
                 Err(e) if e.is_connection_lost() => return Err(e),
                 Err(e) => errors.push(BrowseError { reference: format!("{r}.stVal[ST]"), error: e.to_string() }),
             }
@@ -429,8 +433,8 @@ fn control_flags(ln_ref: &str, specs: &[(&str, SpecNode)], obj_ref: &str) -> Con
 
 /// Baca atribut CF integer. `required` = gagal dicatat walau IED menjawab "tidak ada".
 fn read_cf_int(ied: &Ied, obj_ref: &str, attr: &str, required: bool, errors: &mut Vec<BrowseError>) -> Result<Option<i64>> {
-    match ied.read_object(&cstring(&format!("{obj_ref}.{attr}"))?, ffi::IEC61850_FC_CF) {
-        Ok(v) => Ok(v.as_i64()),
+    match ied.read_object(&format!("{obj_ref}.{attr}"), &Fc::Config) {
+        Ok(v) => Ok(as_i64(&v)),
         Err(e) if e.is_connection_lost() => Err(e),
         Err(e) => {
             if required || !is_absent(&e) {

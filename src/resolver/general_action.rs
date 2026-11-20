@@ -54,5 +54,3 @@ impl Clone for GeneralActionResolver {
     }
 }
 
-unsafe impl Send for GeneralActionResolver {}
-unsafe impl Sync for GeneralActionResolver {}

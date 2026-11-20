@@ -1,5 +1,7 @@
 //! Waktu pesan (padanan `utils/timestamp.rs` FEP IEC 104).
 
+use iec61850_model::Timestamp;
+
 /// Jam server sekarang, ms epoch UTC.
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -7,9 +9,13 @@ pub fn now_ms() -> i64 {
 
 /// Urutan sumber waktu: atribut `t` -> waktu entri report -> jam server.
 /// Waktu IEC 61850 sudah UTC: tidak dikoreksi TIMEZONE seperti waktu RTU IEC 104.
-pub fn message_time(t: Option<(i64, u8)>, entry_time: Option<i64>, now: impl FnOnce() -> i64) -> (i64, &'static str) {
+pub fn message_time(
+    t: Option<&Timestamp>,
+    entry_time: Option<i64>,
+    now: impl FnOnce() -> i64,
+) -> (i64, &'static str) {
     match (t, entry_time) {
-        (Some((ms, _)), _) => (ms, "RTU"),
+        (Some(t), _) => (t.unix_ms(), "RTU"),
         (None, Some(ms)) => (ms, "RTU"),
         (None, None) => (now(), "SERVER"),
     }
@@ -19,11 +25,17 @@ pub fn message_time(t: Option<(i64, u8)>, entry_time: Option<i64>, now: impl FnO
 mod tests {
     use super::*;
 
+    fn ts(ms: i64) -> Timestamp {
+        Timestamp::from_unix_ms(ms)
+    }
+
     #[test]
     fn sumber_waktu() {
         let now = || 999;
-        assert_eq!(message_time(Some((100, 0)), Some(200), now), (100, "RTU")); // atribut t menang
-        assert_eq!(message_time(None, Some(200), now), (200, "RTU")); // waktu entri report
+        // atribut t menang
+        assert_eq!(message_time(Some(&ts(100)), Some(200), now), (100, "RTU"));
+        // waktu entri report
+        assert_eq!(message_time(None, Some(200), now), (200, "RTU"));
         assert_eq!(message_time(None, None, now), (999, "SERVER"));
     }
 }

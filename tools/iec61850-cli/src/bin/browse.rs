@@ -3,7 +3,7 @@
 //!
 //! Pemakaian: browse [host] [port]   (default: ied-sim-1 102)
 
-use iec61850_cli::{ffi, Ied};
+use iec61850_cli::{AcsiClass, Ied};
 
 fn main() {
     if let Err(e) = run() {
@@ -30,12 +30,12 @@ fn run() -> Result<(), String> {
             let ln_ref = format!("{ld}/{ln}");
             println!("  LN  {ln}");
 
-            for name in ied.ln_directory(&ln_ref, ffi::ACSI_CLASS_DATA_OBJECT)? {
+            for name in ied.ln_directory(&ln_ref, AcsiClass::DataObject)? {
                 let attrs = ied.data_directory_fc(&format!("{ln_ref}.{name}"))?;
                 println!("      DO  {name:<12} {}", attrs.join(" "));
             }
 
-            for ds in ied.ln_directory(&ln_ref, ffi::ACSI_CLASS_DATA_SET)? {
+            for ds in ied.ln_directory(&ln_ref, AcsiClass::DataSet)? {
                 let (members, deletable) = ied.dataset_directory(&format!("{ln_ref}.{ds}"))?;
                 let kind = if deletable { "dinamis" } else { "tetap" };
                 println!("      DS  {ds} ({kind}, {} anggota)", members.len());
@@ -44,7 +44,7 @@ fn run() -> Result<(), String> {
                 }
             }
 
-            for (class, fc) in [(ffi::ACSI_CLASS_BRCB, "BR"), (ffi::ACSI_CLASS_URCB, "RP")] {
+            for (class, fc) in [(AcsiClass::Brcb, "BR"), (AcsiClass::Urcb, "RP")] {
                 for rcb in ied.ln_directory(&ln_ref, class)? {
                     println!("      RCB {ln_ref}.{fc}.{rcb}");
                 }

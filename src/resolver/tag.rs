@@ -81,4 +81,3 @@ impl Clone for TagResolver {
     }
 }
 
-unsafe impl Send for TagResolver {}

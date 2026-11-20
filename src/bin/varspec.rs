@@ -5,7 +5,8 @@
 //! Mencetak max PDU hasil negosiasi, lalu per FC: struktur (nama, tipe) atau error-nya, dan nama
 //! GetNameList (fallback browse FEP) untuk objek itu.
 
-use fep_iec61850::iec61850::client::{fc_from_str, ConnectParams, Ied, SpecNode};
+use fep_iec61850::iec61850::client::{ConnectParams, Ied, SpecNode};
+use fep_iec61850::iec61850::reference::parse_fc;
 
 fn main() {
     if let Err(e) = run() {
@@ -28,15 +29,22 @@ fn run() -> Result<(), String> {
     };
     let port: i32 = port.parse().map_err(|_| format!("port tidak valid: {port}"))?;
     let params = ConnectParams { host, port, local_ip: None, connect_timeout_ms: 10_000, request_timeout_ms: 10_000, osi: None };
-    let ied = Ied::connect(&params).map_err(|e| format!("konek {host}:{port}: {e}"))?;
+    // Alat ini program sinkron; `Ied` butuh runtime untuk request MMS-nya.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let ied = Ied::connect_on(&params, rt.handle().clone())
+        .map_err(|e| format!("konek {host}:{port}: {e}"))?;
     println!("terkoneksi {host}:{port}, max PDU {}", ied.max_pdu_size());
 
     let default_fcs = ["ST", "MX", "CO", "CF", "SP"].map(String::from);
     let fcs = if fcs.is_empty() { &default_fcs[..] } else { fcs };
     for fc in fcs {
-        let code = fc_from_str(fc).map_err(|e| e.to_string())?;
+        let code = parse_fc(fc).ok_or_else(|| format!("FC tidak dikenal: {fc}"))?;
         println!("\n== getVariableSpecification {reference} [{fc}]");
-        match ied.variable_spec(reference, code) {
+        match ied.variable_spec(reference, &code) {
             Ok(spec) => print_tree(&spec.tree(), 0),
             Err(e) => println!("ERROR: {e}"),
         }

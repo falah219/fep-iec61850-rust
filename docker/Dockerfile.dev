@@ -1,36 +1,48 @@
-# Satu Dockerfile, tiga stage:
-#   libiec61850 : build library + contoh server (dipakai bersama)
-#   dev         : toolchain Rust untuk build FEP (fase 2+)
-#   ied-sim     : image kecil berisi simulator IED
+# Satu Dockerfile, dua stage:
+#   dev     : toolchain Rust untuk build & test FEP, plus alat commissioning (browse, poll)
+#   ied-sim : image kecil berisi simulator IED dari crate iec61850-rs
+#
+# Build context satu tingkat DI ATAS folder FEP (lihat Dockerfile produksi), karena FEP dan
+# simulatornya sama-sama memakai crate di `iec61850-rs/`:
+#
+#   docker build -f iconics-fep-iec61850/docker/Dockerfile.dev --target ied-sim -t ied-sim .
+#
+# Simulator IED-nya kini `ied_simulator` dari iec61850-rs: MMS (baca, tulis, browse, reporting,
+# kontrol) plus GOOSE. Tidak ada lagi libIEC61850 yang perlu dibangun dari source.
 
-FROM debian:bookworm-slim AS libiec61850
+FROM rust:slim-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake \
+        build-essential cmake pkg-config libssl-dev libsasl2-dev \
     && rm -rf /var/lib/apt/lists/*
-# libIEC61850 v1.6.2.1 dari source di repo (native/libiec61850, lihat THIRD_PARTY_NOTICES.md),
-# tanpa unduh dari internet. Contoh yang ikut hanya simulator (basic_io) + mms_utility.
-COPY native/libiec61850 /src
-RUN cmake -S /src -B /src/build -DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=ON -DBUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX=/usr/local \
-    && cmake --build /src/build -j"$(nproc)" \
-    && cmake --install /src/build \
-    && cp /src/build/examples/server_example_basic_io/server_example_basic_io /usr/local/bin/ied-sim \
-    && cp /src/build/examples/mms_utility/mms_utility /usr/local/bin/mms_utility
+WORKDIR /srv
+COPY iec61850-rs ./iec61850-rs
+COPY iconics-fep-iec61850 ./iconics-fep-iec61850
+# Simulator IED + alat commissioning FEP (browse, poll).
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cd iec61850-rs \
+    && cargo build --release -p iec61850-examples --bin ied_simulator \
+    && cp target/release/ied_simulator /usr/local/bin/ \
+    && cd ../iconics-fep-iec61850/tools/iec61850-cli \
+    && cargo build --release \
+    && cp target/release/browse target/release/poll /usr/local/bin/
 
 FROM rust:slim-bookworm AS dev
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake clang libclang-dev pkg-config libssl-dev libsasl2-dev \
+        build-essential cmake pkg-config libssl-dev libsasl2-dev \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add clippy rustfmt
-COPY --from=libiec61850 /usr/local/lib/ /usr/local/lib/
-COPY --from=libiec61850 /usr/local/include/libiec61850 /usr/local/include/libiec61850
-COPY --from=libiec61850 /usr/local/bin/mms_utility /usr/local/bin/
-# Contoh file SCL simulator (untuk uji scl-import, fase 10)
-COPY --from=libiec61850 /src/examples/server_example_basic_io/simpleIO_direct_control.cid /usr/local/share/libiec61850/
+# Alat commissioning: baca model & dataset IED tanpa menjalankan FEP.
+COPY --from=build /usr/local/bin/browse /usr/local/bin/poll /usr/local/bin/
 WORKDIR /work
 
 FROM debian:bookworm-slim AS ied-sim
-COPY --from=libiec61850 /usr/local/bin/ied-sim /usr/local/bin/mms_utility /usr/local/bin/
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /usr/local/bin/ied_simulator /usr/local/bin/browse /usr/local/bin/poll /usr/local/bin/
 EXPOSE 102
-# Port MMS bisa diganti lewat argumen pertama (dipakai untuk banyak instance)
-ENTRYPOINT ["ied-sim"]
-CMD ["102"]
+# Alamat MMS bisa diganti lewat --mms (dipakai untuk banyak instance), mis.
+#   docker run ied-sim --name SIMIED1 --mms 0.0.0.0:102
+ENTRYPOINT ["ied_simulator"]
+CMD ["--mms", "0.0.0.0:102"]
