@@ -4,11 +4,13 @@
 //! dulu dipanggil dari thread penerima libIEC61850. Jadi aturannya tidak berubah: tidak boleh ada
 //! request MMS di sini, hanya decode + publish.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use iec61850_mms::typed::TypedData;
 use iec61850_mms::Report;
 
-use crate::iec61850::acquisition::{decode, MemberPlan, RtuCtx};
+use crate::domain::{Point, PointState};
+use crate::iec61850::acquisition::{decode, decode_unmapped, MemberPlan, RtuCtx};
 use crate::iec61850::client::Liveness;
 use crate::iec61850::mapper::{action_rank, reason_action};
 use crate::iec61850::traffic;
@@ -20,6 +22,9 @@ pub(crate) struct ReportCtx {
     /// Untuk baris REPORT RX (dataset dari DB / RCB)
     pub(crate) dataset: String,
     pub(crate) members: Vec<MemberPlan>,
+    /// Titik virtual anggota dataset tanpa titik (RTU_DATAS_UNMAPPED, `iec61850::unmapped`) + nilai terakhirnya
+    pub(crate) unmapped: Vec<Point>,
+    pub(crate) unmapped_state: Mutex<Vec<PointState>>,
     /// Report masuk = tanda hidup koneksi
     pub(crate) alive: Arc<Liveness>,
 }
@@ -27,6 +32,54 @@ pub(crate) struct ReportCtx {
 /// BRCB dari tag `.BR.` di referensi (LN apa saja), bukan dari nama RCB.
 fn is_brcb(rcb_ref: &str) -> bool {
     rcb_ref.contains(".BR.")
+}
+
+/// Hasil decode satu report: (indeks titik, action) termapping & titik virtual, gabungan reason, jumlah entri.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Collected {
+    pub(crate) mapped: Vec<(usize, &'static str)>,
+    pub(crate) unmapped: Vec<(usize, &'static str)>,
+    pub(crate) mask: u8,
+    pub(crate) entries: usize,
+}
+
+/// Beberapa anggota untuk satu titik (stVal + q + t): satu entri, action tertinggi.
+fn merge(actions: &mut Vec<(usize, &'static str)>, touched: &[usize], action: &'static str) {
+    for &p in touched {
+        match actions.iter_mut().find(|(q, _)| *q == p) {
+            Some(slot) if action_rank(action) > action_rank(slot.1) => slot.1 = action,
+            Some(_) => {}
+            None => actions.push((p, action)),
+        }
+    }
+}
+
+/// Decode anggota yang termuat di report ke `state` (titik termapping) dan `ustate` (titik virtual).
+/// `included` = (indeks anggota dataset, nilai, reason-for-inclusion), lihat `Report::included`.
+pub(crate) fn collect<'v>(
+    ctx: &ReportCtx,
+    state: &mut [PointState],
+    ustate: &mut [PointState],
+    included: impl IntoIterator<Item = (usize, &'v TypedData, u8)>,
+) -> Collected {
+    let mut c = Collected::default();
+    let mut touched = Vec::new();
+    for (i, value, reason) in included {
+        let Some(member) = ctx.members.get(i) else {
+            continue;
+        };
+        c.mask |= reason;
+        c.entries += 1;
+        let action = reason_action(reason).unwrap_or("DATA_UPDATE");
+        touched.clear();
+        decode(member, value, &ctx.rtu.points, state, &mut touched);
+        merge(&mut c.mapped, &touched, action);
+        touched.clear();
+        // anggota tanpa titik virtual -> tidak ada pick
+        decode_unmapped(member, value, &ctx.unmapped, ustate, &mut touched);
+        merge(&mut c.unmapped, &touched, action);
+    }
+    c
 }
 
 impl ReportCtx {
@@ -41,39 +94,26 @@ impl ReportCtx {
         self.alive.touch();
         let rtu = &self.rtu;
         let Ok(mut state) = rtu.state.lock() else { return };
-        let mut actions: Vec<(usize, &'static str)> = Vec::new();
-        // untuk baris REPORT RX: gabungan reason & jumlah entri yang termuat
-        let (mut mask, mut entries) = (0u8, 0usize);
+        // hanya handler RCB ini yang memakai ustate
+        let mut ustate = self.unmapped_state.lock().unwrap_or_else(PoisonError::into_inner);
 
         // `included()` memasangkan tiap nilai dengan anggota dataset asalnya. Report sebagian
         // (yang biasa, karena dchg hanya memuat yang berubah) punya nilai lebih sedikit daripada
         // anggota dataset, jadi mengindeks nilai dengan nomor anggota akan memasangkan nilai ke
         // titik yang salah.
-        for (i, value, reason) in report.included() {
-            let Some(member) = self.members.get(i) else {
-                continue;
-            };
-            mask |= reason;
-            entries += 1;
-            let action = reason_action(reason).unwrap_or("DATA_UPDATE");
-            let mut touched = Vec::new();
-            decode(member, value, &rtu.points, &mut state, &mut touched);
-            for p in touched {
-                match actions.iter_mut().find(|(q, _)| *q == p) {
-                    Some(slot) if action_rank(action) > action_rank(slot.1) => slot.1 = action,
-                    Some(_) => {}
-                    None => actions.push((p, action)),
-                }
-            }
-        }
+        let c = collect(self, &mut state, &mut ustate, report.included());
 
         // Waktu entri report: dipakai untuk titik yang tidak punya atribut `t`.
         let entry_time = report.entry_time().map(|t| t.unix_ms());
         // titik yang ada di dua RCB tetap ber-rcb pengirim report. stVal + q + t satu titik = satu pesan.
         let origin = self.origin();
-        for (p, action) in actions {
+        for &(p, action) in &c.mapped {
             rtu.publish(p, &state[p], action, entry_time, origin);
         }
+        for &(p, action) in &c.unmapped {
+            rtu.publish_unmapped(&self.unmapped[p], &ustate[p], action, entry_time, origin);
+        }
+        drop(ustate);
         drop(state);
 
         // EntryID dicatat SETELAH report diproses: saat reconnect IED melanjutkan dari entri berikutnya.
@@ -82,7 +122,7 @@ impl ReportCtx {
         let brcb = is_brcb(&self.rcb_ref);
         rtu.log_data(|| {
             let id = entry_id.as_deref().filter(|_| brcb);
-            traffic::report_rx(&self.rcb_ref, &self.dataset, mask, entries, seq, id)
+            traffic::report_rx(&self.rcb_ref, &self.dataset, c.mask, c.entries, seq, id)
         });
         if let Some(id) = entry_id {
             rtu.set_entry_id(&self.rcb_ref, id);
@@ -117,6 +157,8 @@ mod tests {
                 rcb_ref: r.clone(),
                 dataset: "LD/LLN0.ds".into(),
                 members: vec![],
+                unmapped: vec![],
+                unmapped_state: Mutex::default(),
                 alive: Arc::default(),
             })
             .collect()
