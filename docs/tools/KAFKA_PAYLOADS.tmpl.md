@@ -620,7 +620,20 @@ Beberapa anggota dataset untuk satu titik (mis. `stVal` dan `q` terpisah) digabu
 clockNotSynchronized), urutan tetap, dipisah `|`. Tidak ada satu pun → `GOOD`.
 
 `time_desc`: `RTU` = atribut `t` titik, atau waktu entri report kalau titik tidak punya `t` (tidak dikoreksi `TIMEZONE`);
-`SERVER` = jam server FEP (polling tanpa `t`).
+`SERVER` = jam server FEP (polling tanpa `t`, atau `time_source` efektif = `SERVER`).
+
+`time_source` (migrations/0010, kolom opsional `iec61850s.time_source` dan `master_datapoint_iec61850s.time_source`,
+nilai `RTU` / `SERVER` / NULL). Efektif = titik → IED → `RTU`:
+
+| Efektif | `time` / `time_desc` |
+|---|---|
+| `RTU` (default, semua NULL) | aturan di atas: `t` → waktu entri report → jam server |
+| `SERVER` | selalu jam server FEP / `SERVER`, `t` dan waktu entri report diabaikan |
+
+Berlaku untuk `RTU_DATAS` dan `DATAPOINTS` (report maupun polling); titik virtual anggota tanpa titik ikut nilai IED.
+`flag` (termasuk `CLOCK_NOT_SYNC` dari time quality `t`) tetap dihitung apa pun `time_source`-nya. Bentuk dan topik pesan
+tidak berubah. Perubahan `iec61850s.time_source` (CDC) berlaku tanpa reconnect MMS; perubahan di titik me-reload IED
+seperti perubahan mapping lain.
 
 `general_action`: `master_general_actions.code` apa adanya dari DB, **kode internal GRITA, bukan nomor COT**. FEP tidak punya
 konstanta sendiri; nilainya sepenuhnya bergantung isi tabel. Isi tabel di server (dipakai di semua contoh dokumen ini):

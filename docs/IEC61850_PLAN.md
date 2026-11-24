@@ -130,6 +130,7 @@ Kolom mengikuti form **"Add Client" IEC 61850 di UI GRITA** (Configure → Front
 | `p_selector` | Presentation Selector | `00 00 00 01` | Hex, disimpan sebagai string |
 | `s_selector` | Session Selector | `00 01` | Hex |
 | `t_selector` | Transport Selector | `00 01` | Hex |
+| `time_source` | Time Source | null | `RTU` / `SERVER` / null ([migrations/0010](../migrations/0010_time_source.up.sql)). Default titik IED ini, lihat `time_desc` di [KAFKA_PAYLOADS.md](KAFKA_PAYLOADS.md). Diubah tanpa reconnect MMS |
 | `goose_interface` | GOOSE Adapter | null | Nama network interface (misal `eth1`). Untuk subscribe GOOSE, **fitur lanjutan**, bukan fase awal |
 | `scl_file_name` | SCL File | null | File ICD/CID/SCD IED. Lokasi penyimpanan file (DB/object storage/volume) ditanyakan ke saya |
 | `use_scl_file` | Use SCL File | false | true = model dan mapping diambil dari SCL; false = FEP browse model langsung ke IED |
@@ -180,6 +181,7 @@ Kolom yang null **tidak ditulis** ke IED, supaya FEP tidak merusak konfigurasi R
 | `cdc` | ya | `SPS`, `DPS`, `INS`, `ENS`, `ENC`, `ACT`, `ACD`, `MV`, `CMV`, `BCR`, `SPC`, `DPC`, `INC`, `APC`, `BSC` |
 | `value_attribute` | | Null = default dari CDC (`stVal` untuk SPS/DPS/INS/ENS/ENC, `general` untuk ACT/ACD, `mag.f` untuk MV, `cVal.mag.f` untuk CMV, `actVal` untuk BCR) |
 | `deadband` | | Hanya measurement di mode polling: perubahan lebih kecil dari ini tidak dikirim |
+| `time_source` | | `RTU` / `SERVER` / null = ikut `iec61850s.time_source` ([migrations/0010](../migrations/0010_time_source.up.sql)) |
 
 Constraint:
 - `UNIQUE (object_reference, functional_constraint)` per `id_rtu` (cek lewat join ke `master_datapoints`)

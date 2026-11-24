@@ -279,7 +279,7 @@ Aturan yang dipakai (hasil konfirmasi):
 | `object_reference` / `fc` | Tambahan IEC 61850, hanya `RTU_DATAS`, sesudah `rcb`: DO (`LD/LN.DO`) dan FC titik / anggota dataset. `DATAPOINTS` tidak berubah |
 | `group` | `master_data_objects.id_group` (UUID) dari baris `initial` = CDC dan `protocol = 'IEC61850'`; `""` kalau tidak ada. Sama dengan FEP IEC 104 (`group` = UUID) |
 | `general_action` | `master_general_actions.code` **apa adanya** dari DB untuk `name_action` = `action` dan `protocol='IEC61850'`; `null` kalau tidak ada. Kode internal GRITA, **bukan** nomor COT (IEC 104 mengirim `0` untuk `SPONTANEOUS`); nilainya bergantung isi tabel, lihat query di [docs/KAFKA_PAYLOADS.md](docs/KAFKA_PAYLOADS.md#31-rtu_datas-dan-datapoints) |
-| `time` / `time_desc` | atribut `t` (sudah UTC, **tidak** dikoreksi `TIMEZONE`) / `RTU`; tanpa `t` → waktu server / `SERVER` |
+| `time` / `time_desc` | atribut `t` (sudah UTC, **tidak** dikoreksi `TIMEZONE`) / `RTU`; tanpa `t` → waktu server / `SERVER`. `time_source` = `SERVER` (titik / IED) → selalu waktu server / `SERVER` |
 
 Akuisisi per mode (`iec61850s.acquisition_mode`):
 - `REPORT`: RCB dari `iec61850_report_controls`; GI setelah konek + tiap `general_interrogation_interval` (0 = hanya GI awal).
@@ -299,6 +299,9 @@ BRCB (`.BR.`):
   OptFlds selalu memuat reason, time-stamp, dan entryID (BRCB).
 
 Waktu (`time` / `time_desc`): atribut `t` -> waktu entri report (`RTU`) -> jam server (`SERVER`).
+`time_source` ([migrations/0010](migrations/0010_time_source.up.sql), `RTU` / `SERVER` / NULL) per titik
+(`master_datapoint_iec61850s`) lalu per IED (`iec61850s`), default `RTU` = aturan tadi; `SERVER` = selalu jam server.
+Flag `CLOCK_NOT_SYNC` tetap dihitung. Ubah `iec61850s.time_source` = tanpa reconnect MMS.
 
 Shutdown: semua thread IED ditunggu maks `SHUTDOWN_WAIT_SECS` (default 5), lalu `RTU_STATUS=0` dikirim untuk semua IED, baru flush Kafka.
 

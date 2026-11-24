@@ -1,5 +1,6 @@
 //! Konfigurasi satu IED (baris `iec61850s` + parameter env), padanan `domain/rtu_config.rs` FEP IEC 104.
 
+use super::TimeSource;
 use crate::iec61850::client::OsiSide;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,5 +44,7 @@ pub struct RtuConfig {
     pub p_selector: String,
     pub s_selector: String,
     pub t_selector: String,
+    /// iec61850s.time_source (None = NULL, default titik -> RTU)
+    pub time_source: Option<TimeSource>,
 }
 

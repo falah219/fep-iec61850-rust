@@ -120,6 +120,7 @@ mod tests {
             synchro_check: false,
             deadband: None,
             or_cat: None,
+            time_source: None,
         }
     }
 

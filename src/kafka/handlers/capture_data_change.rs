@@ -15,7 +15,7 @@ use serde_json::Value;
 use tracing::{debug, info, warn};
 
 use crate::connection::Manager;
-use crate::domain::RtuConfig;
+use crate::domain::{RtuConfig, TimeSource};
 use crate::kafka::event_handler::{data_id_rtu, is_ours};
 use crate::kafka::models::CaptureDataChangeMessage;
 use crate::repository as repo;
@@ -29,6 +29,8 @@ pub(crate) enum Plan {
     ReloadRow(i32),
     /// Hanya `channel_number` berubah: perbarui channel status ping, tanpa reconnect MMS
     UpdateChannel(i32, i32),
+    /// Hanya `time_source` (boleh bersama `channel_number`) berubah: perbarui sumber waktu IED, tanpa reconnect MMS
+    UpdateTimeSource { id: i32, time_source: Option<TimeSource>, channel: Option<i32> },
     StopRtu(i32),
     /// Reload semua IED + WARN (id_rtu tidak bisa ditentukan)
     ReloadAll(&'static str),
@@ -78,12 +80,33 @@ fn rtu_plan(op: &str, row: Option<&Value>, db_row: impl Fn(i32) -> Option<RtuCon
         // IED baru (INSERT) / belum pernah dimuat
         None if flag("state_rtu") == Some(false) => Plan::Ignore("IED belum dikenal dan state_rtu = false"),
         None => Plan::ReloadRow(id),
-        Some(old) if rtu_config_changed(&old, row) => Plan::ReloadRow(id),
-        Some(old) => match row.and_then(|r| r.get("channel_number")).and_then(Value::as_i64) {
-            Some(ch) if ch != i64::from(old.channel_number) => Plan::UpdateChannel(id, ch as i32),
-            _ => Plan::Ignore("hanya kolom status / non-konfigurasi yang berubah"),
-        },
+        Some(old) => {
+            let channel = row
+                .and_then(|r| r.get("channel_number"))
+                .and_then(Value::as_i64)
+                .filter(|&ch| ch != i64::from(old.channel_number))
+                .map(|ch| ch as i32);
+            if !rtu_config_changed(&old, row) {
+                return match channel {
+                    Some(ch) => Plan::UpdateChannel(id, ch),
+                    None => Plan::Ignore("hanya kolom status / non-konfigurasi yang berubah"),
+                };
+            }
+            // time_source tidak butuh reconnect: kalau hanya kolom itu yang beda, jangan ReloadRow
+            let time_source = row_time_source(row);
+            let new = RtuConfig { time_source, ..old };
+            if rtu_config_changed(&new, row) {
+                Plan::ReloadRow(id)
+            } else {
+                Plan::UpdateTimeSource { id, time_source, channel }
+            }
+        }
     }
+}
+
+/// `time_source` dari `record` (NULL / tidak dikenal = None). Hanya dipakai kalau kolomnya ada di `record`.
+fn row_time_source(row: Option<&Value>) -> Option<TimeSource> {
+    TimeSource::parse(row.and_then(|r| r.get("time_source")).and_then(Value::as_str))
 }
 
 /// true kalau kolom `iec61850s` yang dipakai `RtuConfig` (kecuali `channel_number`, lihat `rtu_plan`) berbeda
@@ -113,6 +136,7 @@ fn rtu_config_changed(cfg: &RtuConfig, row: Option<&Value>) -> bool {
         || text("p_selector", &cfg.p_selector)
         || text("s_selector", &cfg.s_selector)
         || text("t_selector", &cfg.t_selector)
+        || r.get("time_source").is_some() && row_time_source(row) != cfg.time_source
 }
 
 pub(crate) async fn capture_data_change(mgr: &Arc<Manager>, m: CaptureDataChangeMessage) {
@@ -130,6 +154,13 @@ pub(crate) async fn capture_data_change(mgr: &Arc<Manager>, m: CaptureDataChange
         Plan::UpdateChannel(id, ch) => {
             info!(id_rtu = id, channel = ch, "[CDC] {op} {table}: channel_number berubah, tanpa reconnect MMS");
             mgr.set_channel(id, ch);
+        }
+        Plan::UpdateTimeSource { id, time_source, channel } => {
+            info!(id_rtu = id, ?time_source, ?channel, "[CDC] {op} {table}: time_source berubah, tanpa reconnect MMS");
+            mgr.set_time_source(id, time_source);
+            if let Some(ch) = channel {
+                mgr.set_channel(id, ch);
+            }
         }
         Plan::StopRtu(id) => {
             info!(id_rtu = id, "[CDC] {op} {table}: hentikan IED");
@@ -272,6 +303,34 @@ mod tests {
         assert_eq!(plan(&rtu_msg("UPDATE", json!({"channel_number": 104})), db_row), Plan::UpdateChannel(ID, 104));
         // channel + kolom koneksi -> reload (channel ikut terbaca ulang)
         assert_eq!(plan(&rtu_msg("UPDATE", json!({"channel_number": 104, "port": 103})), db_row), Plan::ReloadRow(ID));
+    }
+
+    #[test]
+    fn update_time_source_tanpa_reconnect() {
+        let server = Some(TimeSource::Server);
+        let ts = |v: Value| plan(&rtu_msg("UPDATE", json!({ "time_source": v })), db_row);
+        assert_eq!(ts(json!("SERVER")), Plan::UpdateTimeSource { id: ID, time_source: server, channel: None });
+        assert_eq!(ts(json!("server")), Plan::UpdateTimeSource { id: ID, time_source: server, channel: None });
+        // salinan DB NULL: NULL / tidak dikenal = tidak berubah
+        assert!(matches!(ts(Value::Null), Plan::Ignore(_)));
+        assert!(matches!(ts(json!("GPS")), Plan::Ignore(_)));
+        // SERVER -> NULL
+        let srv = |id: i32| db_row(id).map(|r| RtuConfig { time_source: server, ..r });
+        assert_eq!(
+            plan(&rtu_msg("UPDATE", json!({"time_source": null})), srv),
+            Plan::UpdateTimeSource { id: ID, time_source: None, channel: None }
+        );
+        assert!(matches!(plan(&rtu_msg("UPDATE", json!({"time_source": "SERVER"})), srv), Plan::Ignore(_)));
+        // + channel: tetap tanpa reconnect; + kolom koneksi: reload
+        assert_eq!(
+            plan(&rtu_msg("UPDATE", json!({"time_source": "SERVER", "channel_number": 104})), db_row),
+            Plan::UpdateTimeSource { id: ID, time_source: server, channel: Some(104) }
+        );
+        assert_eq!(plan(&rtu_msg("UPDATE", json!({"time_source": "SERVER", "port": 103})), db_row), Plan::ReloadRow(ID));
+        // rtu_config_changed tetap melihat time_source
+        let cfg = db_row(ID).unwrap();
+        assert!(rtu_config_changed(&cfg, Some(&json!({"time_source": "SERVER"}))));
+        assert!(!rtu_config_changed(&cfg, Some(&json!({"time_source": null}))));
     }
 
     #[test]

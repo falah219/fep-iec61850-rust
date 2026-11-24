@@ -3,6 +3,8 @@
 use iec61850_model::{Quality, Timestamp};
 use serde_json::Value;
 
+use super::TimeSource;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Point {
     pub id_rtu: i32,
@@ -21,6 +23,9 @@ pub struct Point {
     pub deadband: Option<f64>,
     /// orCat khusus titik ini (iec61850_command_formulas.or_cat), None = env CONTROL_OR_CAT
     pub or_cat: Option<i32>,
+    /// master_datapoint_iec61850s.time_source (None = ikut iec61850s.time_source, lalu RTU).
+    /// Efektif dihitung saat publish (`RtuCtx::publish`), supaya perubahan time_source RTU tidak perlu reconnect.
+    pub time_source: Option<TimeSource>,
 }
 
 /// Nilai terakhir satu titik (gabungan value + q + t dari anggota-anggota dataset).

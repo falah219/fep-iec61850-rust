@@ -17,7 +17,7 @@ use crate::config::RuntimeConfig;
 use crate::error::{Iec61850Error::Database, Result};
 use super::network_ping::PingStatus;
 use super::{run_ied, ConnectGate};
-use crate::domain::{Point, RtuConfig};
+use crate::domain::{Point, RtuConfig, TimeSource};
 use crate::iec61850::acquisition::{Ctl, RtuCtx};
 use crate::iec61850::client::RcbSettings;
 use crate::kafka::publisher::Publisher;
@@ -244,6 +244,18 @@ impl Manager {
         }
     }
 
+    /// Hanya `iec61850s.time_source` berubah: perbarui salinan DB + IED yang jalan, TANPA reconnect MMS.
+    /// Titik ikut membaca nilai baru di pesan berikutnya (time_source titik tetap menang).
+    pub fn set_time_source(&self, id: i32, time_source: Option<TimeSource>) {
+        if let Some(mut row) = self.db_row(id).or_else(|| self.config_of(id)) {
+            row.time_source = time_source;
+            self.db_rows.insert(id, row);
+        }
+        if let Some(h) = self.rtus.get(&id) {
+            h.ctx.set_rtu_time_source(time_source);
+        }
+    }
+
     /// Channel untuk status ping: salinan DB terbaru, kalau belum ada konfigurasi thread.
     pub(super) fn channel_of(&self, id: i32, running: i32) -> i32 {
         self.db_rows.get(&id).map_or(running, |r| r.channel_number)
@@ -458,6 +470,7 @@ pub(crate) mod testing {
             p_selector: "00 00 00 01".into(),
             s_selector: "00 01".into(),
             t_selector: "00 01".into(),
+            time_source: None,
         }
     }
 

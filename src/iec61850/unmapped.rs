@@ -104,6 +104,7 @@ pub fn virtual_points<'m>(id_rtu: i32, members: impl IntoIterator<Item = (&'m st
                 synchro_check: false,
                 deadband: None,
                 or_cat: None,
+                time_source: None,
             })
         })
         .collect()

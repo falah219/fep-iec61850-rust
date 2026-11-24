@@ -1,7 +1,7 @@
 //! Bangun `DataMessage` lalu kirim ke RTU_DATAS + DATAPOINTS.
 //! Padanan `kafka/publisher/message_builder.rs` di FEP IEC 104 (alur & aturan sama).
 
-use crate::domain::{Point, PointState};
+use crate::domain::{Point, PointState, TimeSource};
 use crate::iec61850::mapper::{quality_flag, quality_group};
 use crate::kafka::{DataMessage, KafkaProducer, TOPIC_DATAPOINTS, TOPIC_RTU_DATAS};
 use crate::resolver::{FormulaResolver, GeneralActionResolver, GroupResolver, TagResolver};
@@ -45,13 +45,15 @@ pub struct Publisher {
 impl Publisher {
     /// Titik termapping -> RTU_DATAS + DATAPOINTS.
     /// `entry_time` = waktu entri report (ms UTC), dipakai kalau titik tidak punya atribut `t`.
-    pub fn publish(&self, ip: &str, p: &Point, s: &PointState, action: &str, entry_time: Option<i64>, origin: Origin) {
-        self.send(p, self.messages(ip, p, true, s, action, entry_time, origin));
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish(&self, ip: &str, p: &Point, ts: TimeSource, s: &PointState, action: &str, entry_time: Option<i64>, origin: Origin) {
+        self.send(p, self.messages(ip, p, ts, true, s, action, entry_time, origin));
     }
 
     /// Anggota dataset RCB yang belum punya titik (RTU_DATAS_UNMAPPED, `p` = titik virtual): RTU_DATAS saja.
-    pub fn publish_unmapped(&self, ip: &str, p: &Point, s: &PointState, action: &str, entry_time: Option<i64>, origin: Origin) {
-        self.send(p, self.messages(ip, p, false, s, action, entry_time, origin));
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_unmapped(&self, ip: &str, p: &Point, ts: TimeSource, s: &PointState, action: &str, entry_time: Option<i64>, origin: Origin) {
+        self.send(p, self.messages(ip, p, ts, false, s, action, entry_time, origin));
     }
 
     fn send(&self, p: &Point, msgs: Vec<(&'static str, String)>) {
@@ -63,12 +65,13 @@ impl Publisher {
 
     /// (topic, JSON) satu titik. `mapped` = false (titik virtual anggota tanpa IOA): hanya RTU_DATAS, `address` null,
     /// `group` "", tanpa DATAPOINTS (tidak ada tag; alarm memakai DATAPOINTS). `object_reference` / `fc` hanya di
-    /// RTU_DATAS, DATAPOINTS tidak berubah.
+    /// RTU_DATAS, DATAPOINTS tidak berubah. `ts` = time_source efektif (titik -> RTU -> Rtu).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn messages(
         &self,
         ip: &str,
         p: &Point,
+        ts: TimeSource,
         mapped: bool,
         s: &PointState,
         action: &str,
@@ -76,7 +79,7 @@ impl Publisher {
         origin: Origin,
     ) -> Vec<(&'static str, String)> {
         let flag = quality_flag(s.q.as_ref(), s.t.as_ref());
-        let (time, time_desc) = message_time(s.t.as_ref(), entry_time, now_ms);
+        let (time, time_desc) = message_time(ts, s.t.as_ref(), entry_time, now_ms);
         // group: master_data_objects.initial = CDC (titik virtual: "")
         let group = if mapped { self.groups.get_group(&p.cdc).map(sanitize).unwrap_or_default() } else { String::new() };
         // general_action: master_general_actions (protocol IEC61850), kunci = action

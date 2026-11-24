@@ -7,7 +7,7 @@ use tokio_postgres::{Client, Row};
 use tracing::warn;
 
 use super::{db_err, DbResult};
-use crate::domain::{Point, RtuConfig};
+use crate::domain::{Point, RtuConfig, TimeSource};
 use crate::iec61850::client::{OsiSide, RcbSettings};
 use crate::iec61850::mapper::parse_trg_ops;
 use crate::iec61850::mapping::{default_value_attribute, PointMap};
@@ -99,7 +99,7 @@ pub async fn load_rtus(c: &Client, id: Option<i32>) -> DbResult<Vec<RtuConfig>> 
             "SELECT id_rtu, ip_address, port, local_ip_address, acquisition_mode, poll_interval_ms,
                     general_interrogation_interval, connect_timeout_ms, request_timeout_ms,
                     reconnect_time_ms, reconnect_retry_count, state_rtu, channel_number,
-                    ap_title, ae_qualifier, p_selector, s_selector, t_selector
+                    ap_title, ae_qualifier, p_selector, s_selector, t_selector, time_source
              FROM iec61850s WHERE is_deleted = FALSE AND ($1::INT IS NULL OR id_rtu = $1) ORDER BY id_rtu",
             &[&id],
         )
@@ -136,6 +136,7 @@ pub async fn load_rtus(c: &Client, id: Option<i32>) -> DbResult<Vec<RtuConfig>> 
                 p_selector: r.try_get(15)?,
                 s_selector: r.try_get(16)?,
                 t_selector: r.try_get(17)?,
+                time_source: TimeSource::parse(r.try_get::<_, Option<String>>(18)?.as_deref()),
             })
         })
         .collect::<Result<_, _>>()
@@ -220,6 +221,7 @@ fn to_point(row: &Row) -> Result<Point, tokio_postgres::Error> {
         synchro_check: row.try_get(9)?,
         deadband: row.try_get(10)?,
         or_cat: None,
+        time_source: TimeSource::parse(row.try_get::<_, Option<String>>(11)?.as_deref()),
     })
 }
 
@@ -263,7 +265,7 @@ pub async fn load_points(c: &Client, id: Option<i32>) -> DbResult<PointMap> {
         .query(
             "SELECT md.id_rtu, md.ioa, md.tag, x.object_reference, x.functional_constraint, x.cdc,
                     x.value_attribute, cf.ctl_model, COALESCE(cf.interlock_check, FALSE),
-                    COALESCE(cf.synchro_check, FALSE), x.deadband
+                    COALESCE(cf.synchro_check, FALSE), x.deadband, x.time_source
              FROM master_datapoint_iec61850s x
              JOIN master_datapoints md ON md.id = x.id_master_datapoint
              LEFT JOIN iec61850_command_formulas cf

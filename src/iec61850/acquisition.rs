@@ -5,7 +5,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ use super::reference::parse_fc;
 use super::traffic::{self, TrafficLog};
 use super::unmapped;
 use crate::connection::ConnectGate;
-use crate::domain::{ctl_value, CommandAction, CommandJob, CommandReq, CtlVal, Point, PointState, RtuConfig};
+use crate::domain::{ctl_value, CommandAction, CommandJob, CommandReq, CtlVal, Point, PointState, RtuConfig, TimeSource};
 use crate::error::{MmsKind, Result};
 use crate::kafka::publisher::{Origin, Publisher};
 
@@ -261,6 +261,9 @@ pub struct RtuCtx {
     pub traffic: TrafficLog,
     /// RTU_DATAS untuk anggota dataset RCB tanpa titik (env RTU_DATAS_UNMAPPED, diisi Manager; default true)
     pub rtu_datas_unmapped: bool,
+    /// iec61850s.time_source terkini (`TimeSource::encode`). Awal = `rtu.time_source`, diganti Manager saat CDC
+    /// hanya mengubah kolom ini (tanpa reconnect MMS), jadi `rtu.time_source` bisa basi: baca lewat `rtu_time_source()`.
+    rtu_time_source: AtomicU8,
 }
 
 impl RtuCtx {
@@ -272,6 +275,7 @@ impl RtuCtx {
         gate: Arc<ConnectGate>,
     ) -> Self {
         let state = Mutex::new(vec![PointState::default(); points.len()]);
+        let rtu_time_source = AtomicU8::new(TimeSource::encode(rtu.time_source));
         let (osi, errors) = osi_params(rtu.osi_side, &rtu.ap_title, rtu.ae_qualifier, &rtu.p_selector, &rtu.s_selector, &rtu.t_selector);
         for e in &errors {
             error!(id_rtu = rtu.id_rtu, "parameter OSI: {e}");
@@ -291,6 +295,7 @@ impl RtuCtx {
             unmapped_ioas: Vec::new(),
             traffic: TrafficLog::new(false, 0),
             rtu_datas_unmapped: true,
+            rtu_time_source,
         }
     }
 
@@ -308,13 +313,27 @@ impl RtuCtx {
         self.publisher.producer.send_log_raw(&self.rtu.ip_address, self.rtu.id_rtu, &format!("{} {line}", traffic::ts()));
     }
 
+    pub fn rtu_time_source(&self) -> Option<TimeSource> {
+        TimeSource::decode(self.rtu_time_source.load(Ordering::Relaxed))
+    }
+
+    pub fn set_rtu_time_source(&self, v: Option<TimeSource>) {
+        self.rtu_time_source.store(TimeSource::encode(v), Ordering::Relaxed);
+    }
+
+    /// time_source efektif titik ini: titik -> RTU -> Rtu.
+    pub(crate) fn time_source(&self, p: &Point) -> TimeSource {
+        TimeSource::effective(p.time_source, self.rtu_time_source())
+    }
+
     pub(crate) fn publish(&self, i: usize, s: &PointState, action: &str, entry_time: Option<i64>, origin: Origin) {
-        self.publisher.publish(&self.rtu.ip_address, &self.points[i], s, action, entry_time, origin);
+        let p = &self.points[i];
+        self.publisher.publish(&self.rtu.ip_address, p, self.time_source(p), s, action, entry_time, origin);
     }
 
     /// Titik virtual anggota tanpa titik: RTU_DATAS saja (`address` null).
     pub(crate) fn publish_unmapped(&self, p: &Point, s: &PointState, action: &str, entry_time: Option<i64>, origin: Origin) {
-        self.publisher.publish_unmapped(&self.rtu.ip_address, p, s, action, entry_time, origin);
+        self.publisher.publish_unmapped(&self.rtu.ip_address, p, self.time_source(p), s, action, entry_time, origin);
     }
 
     fn entry_id(&self, rcb_ref: &str) -> Option<Vec<u8>> {
@@ -1019,6 +1038,7 @@ mod tests {
             synchro_check: false,
             deadband: None,
             or_cat: None,
+            time_source: None,
         };
         let (st, mx, co) = (pt("ST", "SPS"), pt("MX", "MV"), pt("CO", "SPC"));
         assert!(!polled("HYBRID", &st) && polled("HYBRID", &mx) && !polled("HYBRID", &co));
@@ -1145,6 +1165,7 @@ mod tests {
             synchro_check: false,
             deadband: None,
             or_cat: None,
+            time_source: None,
         };
         let rcb = |r: &str| (r.to_string(), RcbSettings::default());
         assert_eq!(probe_reference(&[pt("BAY1LD0/XCBR1.Pos")], &[rcb("X/LLN0.BR.b")]).as_deref(), Some("BAY1LD0/LLN0.Mod.stVal"));
@@ -1193,6 +1214,63 @@ mod tests {
         assert_eq!(ctx.entry_id(brcb), None);
     }
 
+    /// time_source efektif (titik -> RTU -> Rtu) di RTU_DATAS + DATAPOINTS; SERVER mengabaikan `t` & waktu entri,
+    /// flag CLOCK_NOT_SYNC tetap dihitung. Ganti time_source RTU di ctx yang jalan langsung berlaku.
+    #[tokio::test]
+    async fn time_source_server_abaikan_t_flag_tetap() {
+        use iec61850_model::Timestamp;
+        let mgr = crate::connection::testing::manager();
+        mgr.publisher.tags.add_tag(9001, 1001, "BAY1_CB_1001".into());
+        let point = Point {
+            id_rtu: 9001,
+            ioa: 1001,
+            tag: None,
+            object_reference: "LD/XCBR1.Pos".into(),
+            fc: "ST".into(),
+            cdc: "DPS".into(),
+            value_attribute: "stVal".into(),
+            ctl_model: None,
+            interlock_check: false,
+            synchro_check: false,
+            deadband: None,
+            or_cat: None,
+            time_source: None,
+        };
+        let ctx = RtuCtx::new(crate::connection::testing::rtu(9001), vec![], vec![point], Arc::clone(&mgr.publisher), Arc::new(ConnectGate::new(1)));
+        // t = 100 ms, time quality clockNotSynchronized
+        let s = PointState {
+            value: json!(2),
+            q: Some(Quality::from_bits(0)),
+            t: Some(Timestamp { clock_not_sync: true, ..Timestamp::from_unix_ms(100) }),
+        };
+        let msgs = |p: &Point| -> Vec<Value> {
+            mgr.publisher
+                .messages("10.0.0.1", p, ctx.time_source(p), true, &s, "DATA_CHANGE", Some(200), Origin::Polling)
+                .into_iter()
+                .map(|(_, j)| serde_json::from_str(&j).unwrap())
+                .collect()
+        };
+        let p = &ctx.points[0];
+
+        // default (semua NULL) = perilaku lama
+        for v in msgs(p) {
+            assert_eq!((&v["time"], &v["time_desc"], &v["flag"]), (&json!(100), &json!("RTU"), &json!("CLOCK_NOT_SYNC")));
+        }
+
+        // RTU = SERVER (tanpa reconnect: ganti di ctx)
+        ctx.set_rtu_time_source(Some(TimeSource::Server));
+        let m = msgs(p);
+        assert_eq!(m.len(), 2, "RTU_DATAS + DATAPOINTS");
+        for v in m {
+            assert_eq!((&v["time_desc"], &v["flag"]), (&json!("SERVER"), &json!("CLOCK_NOT_SYNC")));
+            assert!(v["time"].as_i64().unwrap() > 1_000_000, "jam server, bukan t / entry_time");
+        }
+
+        // titik RTU menang atas RTU SERVER
+        let rtu_point = Point { time_source: Some(TimeSource::Rtu), ..p.clone() };
+        assert_eq!(msgs(&rtu_point)[0]["time_desc"], "RTU");
+    }
+
     /// Report berisi anggota termapping (XCBR1.Pos) + tanpa titik (GGIO1.Ind1): RTU_DATAS untuk keduanya (address angka
     /// vs null), DATAPOINTS hanya termapping. RTU_DATAS_UNMAPPED=false: anggota tanpa titik tidak dikirim (perilaku lama).
     #[tokio::test]
@@ -1217,6 +1295,7 @@ mod tests {
             synchro_check: false,
             deadband: None,
             or_cat: None,
+            time_source: None,
         };
         let rtu = Arc::new(RtuCtx::new(
             crate::connection::testing::rtu(9302),
@@ -1267,7 +1346,7 @@ mod tests {
         let origin = ctx.origin();
         let msgs = |p: &Point, s: &PointState, mapped: bool| -> Vec<(&'static str, Value)> {
             rtu.publisher
-                .messages(&rtu.rtu.ip_address, p, mapped, s, "DATA_CHANGE", None, origin)
+                .messages(&rtu.rtu.ip_address, p, rtu.time_source(p), mapped, s, "DATA_CHANGE", None, origin)
                 .into_iter()
                 .map(|(t, j)| (t, serde_json::from_str(&j).unwrap()))
                 .collect()

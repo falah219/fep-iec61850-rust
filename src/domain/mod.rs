@@ -3,7 +3,9 @@
 mod command;
 mod point;
 mod rtu_config;
+mod time_source;
 
 pub use command::{ctl_value, dpc_close_value, CommandAction, CommandJob, CommandReq, CtlVal};
 pub use point::{Point, PointState};
 pub use rtu_config::RtuConfig;
+pub use time_source::TimeSource;

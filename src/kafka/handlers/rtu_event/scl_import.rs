@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
-use tracing::{info, warn};
+use tracing::info;
 
 use super::browse::{responses, SclMeta, MAX_PART_BYTES};
 use crate::connection::Manager;
