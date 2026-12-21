@@ -7,8 +7,8 @@
 # menjangkau simulator lewat nama host ied-sim-1 / ied-sim-2 port 102.
 x-ied-sim: &ied-sim
   build:
-    context: ..
-    dockerfile: iconics-fep-iec61850/docker/Dockerfile.dev
+    context: .
+    dockerfile: docker/Dockerfile.dev
     target: ied-sim
   image: fep61850-ied-sim
   restart: unless-stopped

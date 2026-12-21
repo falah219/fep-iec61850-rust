@@ -1,17 +1,18 @@
-# Context build satu tingkat di atas folder ini (lihat Dockerfile), jadi pola di sini
-# relatif terhadap folder induk yang memuat iconics-fep-iec61850/ dan iec61850-rs/.
+# Context build = root repo ini (Dockerfile & docker/Dockerfile.dev).
+# tools/ dan libs/iec61850-rs/examples/ dipakai docker/Dockerfile.dev, jadi tidak di-ignore;
+# Dockerfile produksi cukup tidak meng-COPY-nya.
 **/target/
 **/logs/
 **/*.log
 **/.env
 **/.DS_Store
 **/.git/
-iconics-fep-iec61850/tools/
-iconics-fep-iec61850/docs/
-iconics-fep-iec61850/migrations/
-iconics-fep-iec61850/kubernetes/
-iconics-fep-iec61850/test-env/
-iec61850-rs/studio/
-iec61850-rs/examples/
+docs/
+migrations/
+kubernetes/
+test-env/
+# studio/studio-core anggota workspace library (cargo butuh manifest-nya), GUI-nya tidak
+libs/iec61850-rs/studio/src-tauri/
+libs/iec61850-rs/studio/dist/
 **/*.sql
 **/*.csv

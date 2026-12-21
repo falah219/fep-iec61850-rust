@@ -1,14 +1,11 @@
 # syntax=docker/dockerfile:1
 # Image produksi FEP IEC 61850 (pola sama dengan Dockerfile FEP IEC 104).
 #
-# PENTING: build context satu tingkat DI ATAS folder ini, karena FEP memakai crate
-# `iec61850-rs` lewat path dependency:
+# Build dari root repo ini (library iec61850-rs ikut di libs/iec61850-rs):
 #
-#   docker build -f iconics-fep-iec61850/Dockerfile -t fep-iec61850 .
+#   docker build -t fep-iec61850 .
 #
-# dijalankan dari folder yang memuat `iconics-fep-iec61850/` dan `iec61850-rs/`.
-#
-# Tidak ada lagi libIEC61850: seluruh stack IEC 61850 adalah crate Rust di repo sebelah,
+# Tidak ada lagi libIEC61850: seluruh stack IEC 61850 adalah crate Rust di libs/iec61850-rs,
 # jadi tidak ada cmake/clang untuk library C, tidak ada bindgen, dan tidak ada `unsafe`
 # di FEP ini. cmake tetap dipasang karena rdkafka membangun librdkafka dari source.
 
@@ -20,16 +17,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /srv
-# Library IEC 61850 (path dependency) dan FEP-nya.
-COPY iec61850-rs/Cargo.toml iec61850-rs/Cargo.lock ./iec61850-rs/
-COPY iec61850-rs/crates ./iec61850-rs/crates
-COPY iconics-fep-iec61850/Cargo.toml iconics-fep-iec61850/Cargo.lock ./iconics-fep-iec61850/
-COPY iconics-fep-iec61850/src ./iconics-fep-iec61850/src
+# FEP + library IEC 61850 (path dependency libs/iec61850-rs).
+COPY Cargo.toml Cargo.lock ./
+COPY libs/iec61850-rs/Cargo.toml libs/iec61850-rs/Cargo.lock ./libs/iec61850-rs/
+COPY libs/iec61850-rs/crates ./libs/iec61850-rs/crates
+COPY src ./src
 
-WORKDIR /srv/iconics-fep-iec61850
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/srv/iconics-fep-iec61850/target \
+    --mount=type=cache,target=/srv/target \
     cargo build --release --bin fep-iec61850 \
     && cp target/release/fep-iec61850 /usr/local/bin/fep-iec61850 \
     && strip /usr/local/bin/fep-iec61850

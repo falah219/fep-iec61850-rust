@@ -21,10 +21,24 @@ git diff --stat docs                      # tanpa perubahan template/contoh = ko
 docker compose -f docker-compose.dev.yml exec -w /work dev cargo test payload   # contoh harus cocok dengan kode
 ```
 
+## Library iec61850-rs
+
+Stack IEC 61850 (crate `iec61850-mms`, `iec61850-model`, `iec61850-scl`) ikut di repo ini di
+[libs/iec61850-rs/](libs/iec61850-rs/), jadi repo ini bisa di-clone lalu langsung di-build tanpa repo lain.
+
+- Asal: zip `Library-iec61850-Rust-main` dari darie, 2026-12-21 (commit `b19e978d2f9d7d28d26b795340d1fb98c7a6d3bc`).
+  Lisensi MIT: [libs/iec61850-rs/LICENSE](libs/iec61850-rs/LICENSE).
+- Perubahan library dilakukan **langsung di folder ini** (satu sumber kebenaran), bukan di salinan lain.
+- Library tetap workspace Cargo sendiri (tidak digabung ke FEP). Build & test library:
+
+```bash
+cd libs/iec61850-rs && cargo test
+```
+
 ## Fase 1 — Lingkungan dev + simulator IED
 
 Isi:
-- `docker/Dockerfile.dev` — dua stage, keduanya dibangun dari crate `iec61850-rs` di repo sebelah
+- `docker/Dockerfile.dev` — dua stage, keduanya dibangun dari crate di `libs/iec61850-rs`
   (lihat [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)):
   - stage `dev`: Rust + alat commissioning (`browse`, `poll`) untuk build & test FEP
   - stage `ied-sim`: `ied_simulator` dari `iec61850-rs` sebagai IED simulasi (MMS + reporting +
@@ -526,8 +540,8 @@ muncul di root repo (keduanya di-ignore git). Untuk ICD/CID IED sebenarnya, gant
 
 > Uji beban 100 IED (fase 11) **ditunda** sampai service simulator siap.
 
-- [Dockerfile](Dockerfile): `cargo build --release` (build context satu tingkat di atas folder ini,
-  karena `iec61850-rs` dipakai sebagai path dependency),
+- [Dockerfile](Dockerfile): `cargo build --release` (build context = root repo, `docker build -t fep-iec61850 .`;
+  `libs/iec61850-rs` dipakai sebagai path dependency),
   runtime `debian:bookworm-slim`, user non-root dengan `cap_net_raw` (ping).
 - [kubernetes/](kubernetes/) — pola `kubernetes/232` FEP IEC 104:
   - `statefulset.yaml`: **1 replika** (tidak boleh 2 pod konek ke IED yang sama), root + `NET_RAW` seperti IEC 104,

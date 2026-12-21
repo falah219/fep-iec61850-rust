@@ -3,14 +3,15 @@
 ## Stack IEC 61850
 
 FEP ini **tidak lagi memakai libIEC61850**. Seluruh protokol IEC 61850 (MMS/8-1, GOOSE, Sampled
-Values, SCL/61850-6) datang dari crate Rust `iec61850-rs` di repo sebelah:
+Values, SCL/61850-6) datang dari crate Rust `iec61850-rs` yang ikut di repo ini:
 
 | | |
 |---|---|
 | Nama | `iec61850-rs` |
-| Lokasi | `../iec61850-rs` (path dependency, lihat `Cargo.toml`) |
+| Lokasi | `libs/iec61850-rs` (ikut di repo; path dependency, lihat `Cargo.toml`) |
+| Sumber | zip `Library-iec61850-Rust-main` dari darie, 2026-12-21 (commit `b19e978d2f9d7d28d26b795340d1fb98c7a6d3bc`) |
 | Crate yang dipakai | `iec61850-mms`, `iec61850-model`, `iec61850-scl` |
-| Lisensi | MIT |
+| Lisensi | MIT, teks lengkap di `libs/iec61850-rs/LICENSE` |
 | Bahasa | Rust murni, `#![forbid(unsafe_code)]` |
 
 Akibatnya:
@@ -19,8 +20,8 @@ Akibatnya:
   dan tidak ada satu pun blok `unsafe` di FEP ini.
 - Image produksi & dev tidak lagi memasang `clang`/`libclang-dev`. `cmake` tetap ada, tapi
   hanya karena `rdkafka` membangun librdkafka dari source.
-- Build context Docker naik satu tingkat supaya `../iec61850-rs` ikut terbaca
-  (lihat komentar di `Dockerfile`).
+>>>
+
 - **Pertanyaan lisensi GPLv3 tidak berlaku lagi** (docs/CATATAN_TERBUKA.md no. 11): tidak ada
   lagi kode GPLv3 yang di-link ke binary FEP, jadi tidak perlu lisensi komersial MZ Automation
   dan tidak ada kewajiban menyertakan source GPLv3.

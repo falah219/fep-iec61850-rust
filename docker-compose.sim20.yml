@@ -4,8 +4,8 @@
 # Seed DB: migrations/seed_sim20.sql. Skrip uji: scripts/uji_konek_serentak.sh
 x-ied-sim: &ied-sim
   build:
-    context: ..
-    dockerfile: iconics-fep-iec61850/docker/Dockerfile.dev
+    context: .
+    dockerfile: docker/Dockerfile.dev
     target: ied-sim
   image: fep61850-ied-sim
   restart: unless-stopped

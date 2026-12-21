@@ -33,9 +33,10 @@ dotenv = "0.15"
 
 # Stack IEC 61850 sendiri, menggantikan libiec61850 lewat FFI.
 # Semuanya Rust murni, jadi FEP ini tidak punya satu pun blok unsafe.
-iec61850-mms = { path = "../iec61850-rs/crates/mms", features = ["tls"] }
-iec61850-model = { path = "../iec61850-rs/crates/model" }
-iec61850-scl = { path = "../iec61850-rs/crates/scl" }
+# Library-nya ikut di repo ini: libs/iec61850-rs (lihat README, bagian "Library iec61850-rs").
+iec61850-mms = { path = "libs/iec61850-rs/crates/mms", features = ["tls"] }
+iec61850-model = { path = "libs/iec61850-rs/crates/model" }
+iec61850-scl = { path = "libs/iec61850-rs/crates/scl" }
 rdkafka = { version = "0.36", features = ["cmake-build", "ssl", "sasl", "tokio"] }
 # Kunci sama dengan FEP IEC 104. rdkafka-sys 4.10 (librdkafka 2.12) butuh header curl
 # walau curl dimatikan -> gagal build tanpa libcurl-dev.

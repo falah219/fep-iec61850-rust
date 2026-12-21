@@ -2,10 +2,10 @@
 #   dev     : toolchain Rust untuk build & test FEP, plus alat commissioning (browse, poll)
 #   ied-sim : image kecil berisi simulator IED dari crate iec61850-rs
 #
-# Build context satu tingkat DI ATAS folder FEP (lihat Dockerfile produksi), karena FEP dan
-# simulatornya sama-sama memakai crate di `iec61850-rs/`:
+# Build context = root repo ini. FEP dan simulatornya sama-sama memakai crate di
+# `libs/iec61850-rs/`:
 #
-#   docker build -f iconics-fep-iec61850/docker/Dockerfile.dev --target ied-sim -t ied-sim .
+#   docker build -f docker/Dockerfile.dev --target ied-sim -t ied-sim .
 #
 # Simulator IED-nya kini `ied_simulator` dari iec61850-rs: MMS (baca, tulis, browse, reporting,
 # kontrol) plus GOOSE. Tidak ada lagi libIEC61850 yang perlu dibangun dari source.
@@ -15,15 +15,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake pkg-config libssl-dev libsasl2-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /srv
-COPY iec61850-rs ./iec61850-rs
-COPY iconics-fep-iec61850 ./iconics-fep-iec61850
+COPY . ./
 # Simulator IED + alat commissioning FEP (browse, poll).
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    cd iec61850-rs \
+    cd libs/iec61850-rs \
     && cargo build --release -p iec61850-examples --bin ied_simulator \
     && cp target/release/ied_simulator /usr/local/bin/ \
-    && cd ../iconics-fep-iec61850/tools/iec61850-cli \
+    && cd /srv/tools/iec61850-cli \
     && cargo build --release \
     && cp target/release/browse target/release/poll /usr/local/bin/
 

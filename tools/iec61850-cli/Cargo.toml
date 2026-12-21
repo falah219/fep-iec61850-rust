@@ -13,6 +13,6 @@ name = "poll"
 path = "src/bin/poll.rs"
 
 [dependencies]
-iec61850-mms = { path = "../../../iec61850-rs/crates/mms" }
-iec61850-model = { path = "../../../iec61850-rs/crates/model" }
+iec61850-mms = { path = "../../libs/iec61850-rs/crates/mms" }
+iec61850-model = { path = "../../libs/iec61850-rs/crates/model" }
 tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "time", "net"] }
