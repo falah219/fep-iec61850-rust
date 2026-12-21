@@ -1,0 +1,18 @@
+[package]
+name = "iec61850-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "IEC 61850 ACSI information model (logical devices, nodes, data objects, CDCs, datasets, control)"
+
+[dependencies]
+thiserror.workspace = true
+chrono.workspace = true
+serde = { workspace = true, optional = true }
+
+[features]
+default = []
+serde = ["dep:serde"]

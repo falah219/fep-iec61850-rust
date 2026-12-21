@@ -1,0 +1,15 @@
+[package]
+name = "iec61850-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "IEC 61850-8-1 MMS Data CHOICE codec and UtcTime/BinaryTime encoding, shared by MMS, GOOSE and Sampled Values"
+
+[dependencies]
+iec61850-ber.workspace = true
+iec61850-model.workspace = true
+chrono.workspace = true
+thiserror.workspace = true

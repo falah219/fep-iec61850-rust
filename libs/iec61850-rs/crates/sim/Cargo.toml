@@ -1,0 +1,32 @@
+[package]
+name = "iec61850-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Reusable IED and SCADA master simulators for IEC 61850, including SCL-driven IEDs"
+
+[dependencies]
+iec61850-model.workspace = true
+iec61850-mms.workspace = true
+iec61850-goose.workspace = true
+iec61850-sv.workspace = true
+iec61850-l2.workspace = true
+iec61850-scl.workspace = true
+iec61850-security.workspace = true
+thiserror.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+serde = { workspace = true, features = ["derive"] }
+rustls = { workspace = true, optional = true }
+tracing.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync", "net", "time", "macros"] }
+
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "iec61850-mms/tls", "iec61850-security/tls"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

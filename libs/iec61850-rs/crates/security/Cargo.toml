@@ -1,0 +1,31 @@
+[package]
+name = "iec61850-security"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "IEC 62443 / IEC 62351 security controls for IEC 61850: mTLS, RBAC, audit chain, validation, HMAC"
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+subtle.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-pemfile = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+x509-parser = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
+
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "dep:rustls-pemfile", "dep:rcgen", "dep:x509-parser"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

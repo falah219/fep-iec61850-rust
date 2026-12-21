@@ -1,0 +1,17 @@
+[package]
+name = "iec61850-scl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "IEC 61850-6 SCL (SCD/ICD/CID/SSD) parser and projection onto the ACSI model"
+
+[dependencies]
+iec61850-model.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+

@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "IEC 61850 Studio",
+  "version": "1.0.0",
+  "identifier": "com.darie.iec61850studio",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "IEC 61850 Studio",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1100,
+        "minHeight": 680,
+        "backgroundColor": "#0f1720"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "app",
+      "dmg",
+      "deb",
+      "msi"
+    ],
+    "copyright": "MIT",
+    "category": "Utility",
+    "shortDescription": "Simulator & tester IED / RTU IEC 61850",
+    "longDescription": "Tester dan simulator IEC 61850: klien MMS (browse, read/write, report, control), skenario test otomatis, monitor dan publisher GOOSE, serta simulator IED dari file SCL (ICD/CID/SCD).",
+    "icon": [
+      "icons/icon.png"
+    ]
+  }
+}

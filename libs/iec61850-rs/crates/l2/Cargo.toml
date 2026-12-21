@@ -1,0 +1,22 @@
+[package]
+name = "iec61850-l2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Layer-2 transports for IEC 61850 GOOSE/SV: loopback bus, UDP multicast, raw Ethernet"
+
+[dependencies]
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "net", "time", "macros", "io-util"] }
+tracing.workspace = true
+socket2.workspace = true
+async-trait.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }

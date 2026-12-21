@@ -1,0 +1,35 @@
+[package]
+name = "iec61850-studio"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+authors = ["darie"]
+description = "IEC 61850 Studio: tester and simulator for IEC 61850 IEDs and RTUs"
+default-run = "iec61850-studio"
+
+# Its own workspace: the Tauri shell needs the host's webview development
+# libraries, which the library workspace does not, so `cargo test` there never
+# has to build a GUI.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+iec61850-studio-core = { path = "../studio-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+# Enabled by `tauri dev`/`tauri build` to pick up the development server.
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

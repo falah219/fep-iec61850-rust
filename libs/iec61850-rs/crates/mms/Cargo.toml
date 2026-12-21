@@ -1,0 +1,29 @@
+[package]
+name = "iec61850-mms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "IEC 61850-8-1 / ISO 9506 MMS client and server over TPKT+COTP and the full OSI upper stack"
+
+[dependencies]
+iec61850-ber.workspace = true
+iec61850-model.workspace = true
+iec61850-data.workspace = true
+iec61850-security.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "net", "time", "macros", "io-util"] }
+tokio-rustls = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+async-trait.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
+
+[features]
+default = ["tls"]
+tls = ["dep:tokio-rustls", "dep:rustls", "iec61850-security/tls"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }

@@ -10,3 +10,7 @@ logs/
 
 # secret asli Kubernetes
 kubernetes/secret.yaml
+
+# library iec61850-rs (libs/)
+libs/iec61850-rs/target/
+libs/iec61850-rs/studio/src-tauri/target*

@@ -1,0 +1,12 @@
+[package]
+name = "iec61850-ber"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Minimal ASN.1 BER TLV primitives for IEC 61850 application PDUs"
+
+[dependencies]
+thiserror.workspace = true

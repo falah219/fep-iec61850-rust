@@ -1,0 +1,25 @@
+[package]
+name = "iec61850-examples"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Runnable examples for the IEC 61850 crates"
+publish = false
+
+[dependencies]
+iec61850-model.workspace = true
+iec61850-mms.workspace = true
+iec61850-goose.workspace = true
+iec61850-sv.workspace = true
+iec61850-l2.workspace = true
+iec61850-scl.workspace = true
+iec61850-security.workspace = true
+iec61850-sim.workspace = true
+clap.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal", "io-std", "io-util", "sync"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
